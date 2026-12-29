@@ -26,7 +26,7 @@ await import('../../web/vendor/jsQR.js');
 
 export const PAGE = readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
 
-/** How fast the codes change on the sending screen in tests. The page's default is 700 ms, far too slow to wait for. */
+/** How fast the codes change on the sending screen in tests: far too fast to wait for at the page's default. */
 export const FRAME_INTERVAL_MS = 15;
 
 /** The shape of a generated one-time passphrase. */
@@ -51,8 +51,12 @@ after(() => {
   }
 });
 
-/** A fresh device: the real page document, with the application started on it. */
-export function openDevice({ insecure = false } = {}) {
+/**
+ * A fresh device: the real page document, with the application started on it.
+ * Compression is off unless a test turns it on: most tests are about frames,
+ * and want as many of them as the content makes.
+ */
+export function openDevice({ insecure = false, compression = 'off' } = {}) {
   const environment = installStandIns();
   // The tests are written against the Chinese words of the interface.
   setLang('zh');
@@ -67,6 +71,7 @@ export function openDevice({ insecure = false } = {}) {
     topbar: document.getElementById('topbar'),
     statusline: document.getElementById('statusline'),
   });
+  app.settings.compression = compression;
   app.start();
   // The page stops with its environment, as it does on pagehide: a camera or a transfer it has
   // running must not outlive the globals it runs on, nor schedule anything after they are gone.
@@ -196,11 +201,18 @@ function snapshot(canvas) {
  * between two looks at the screen. Looking by the clock is a lottery: the
  * reader and the screen run at about the same pace, and on a busy machine the
  * last few frames can stay unseen for a long time.
+ *
+ * Once the sources have all been shown the screen goes on to repair frames,
+ * which are different codes too: the count of them is not waited for.
  */
 export async function readTheScreen(document) {
   const decoder = createDecoder();
   const counter = squeezed(document.querySelector('.stage__counter'));
-  const planned = counter.startsWith('共') ? 1 : Number(counter.split('/')[1].match(/\d+/)[0]);
+  const planned = counter.startsWith('共')
+    ? 1
+    : counter.startsWith('第')
+      ? Number(counter.split('/')[1].match(/\d+/)[0])
+      : Number(counter.match(/共(\d+)帧/)[1]);
   const frames = new Map();
   const drawn = [];
   const contexts = [];
@@ -258,6 +270,51 @@ export async function finishSending(device) {
       counter: squeezed(document.querySelector('.stage__counter')),
     },
   };
+}
+
+/**
+ * Keeps watching the sending screen, which goes on after the frames the
+ * transfer is made of, until `count` more codes have been drawn, and returns
+ * them: the repair frames and the repeated frames of the transfer.
+ */
+export async function readMoreCodes(document, count, { known = [] } = {}) {
+  const decoder = createDecoder();
+  const frames = new Map(known.map((frame) => [frame.text, frame.canvas]));
+  const seen = new Set(known.map((frame) => frame.text));
+  const drawn = [];
+  const contexts = [];
+  for (const canvas of document.querySelectorAll('.stage__canvas')) {
+    const context = canvas.getContext('2d');
+    if (!('kept' in context)) {
+      const drawImage = context.drawImage;
+      context.kept = null;
+      context.drawImage = function (...args) {
+        drawImage.apply(this, args);
+        if (this.kept !== null) this.kept.push(snapshot(canvas));
+      };
+    }
+    context.kept = drawn;
+    contexts.push(context);
+  }
+  try {
+    await waitFor(
+      async () => {
+        while (drawn.length > 0) {
+          const canvas = drawn.shift();
+          const [text] = await decoder.scan(canvas, { maxWidth: 2000 });
+          if (text && !seen.has(text)) {
+            seen.add(text);
+            frames.set(text, canvas);
+          }
+        }
+        return seen.size >= known.length + count;
+      },
+      `${count} more codes on the sending screen`,
+    );
+  } finally {
+    for (const context of contexts) context.kept = null;
+  }
+  return [...frames].map(([text, canvas]) => ({ text, canvas }));
 }
 
 /** Types the two halves of a check code as a sending screen shows it, and leaves the confirming to the caller. */

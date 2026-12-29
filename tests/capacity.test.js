@@ -15,7 +15,8 @@ import {
   presetById,
 } from '../web/assets/js/qr/capacity.js';
 import { HEADER_LEN, TAG_LEN } from '../web/assets/js/protocol/frame.js';
-import { encodeName, manifestPlaintextLength } from '../web/assets/js/protocol/message.js';
+import { encodeName } from '../web/assets/js/protocol/message.js';
+import { SYMBOL_HEADER_LEN, manifestSymbolLength } from '../web/assets/js/protocol/symbol.js';
 import { base45EncodedLength, base45Encode } from '../web/assets/js/util/base45.js';
 import { randomBytes, utf8Decode } from '../web/assets/js/util/bytes.js';
 
@@ -61,7 +62,9 @@ test('a full frame encodes to exactly the preset version', () => {
 test('capacity accounts for the protocol overhead', () => {
   const cap = frameCapacity(20, 'M');
   assert.equal(cap.plaintextBytes, cap.frameBytes - HEADER_LEN - TAG_LEN);
-  assert.ok(cap.plaintextBytes > manifestPlaintextLength(0, 0) + MIN_CHUNK_BYTES);
+  assert.equal(cap.symbolBytes, cap.plaintextBytes - SYMBOL_HEADER_LEN, 'what a symbol fills after its header');
+  assert.equal(cap.chunkBytes, cap.symbolBytes - 2, 'a data symbol spends two bytes on its chunk length');
+  assert.ok(cap.plaintextBytes > manifestSymbolLength(0, 0) + MIN_CHUNK_BYTES);
   assert.ok(cap.chunkBytes <= cap.plaintextBytes);
   assert.throws(() => frameCapacity(0, 'M'), RangeError);
   assert.throws(() => frameCapacity(41, 'M'), RangeError);
@@ -72,6 +75,7 @@ test('capacity accounts for the protocol overhead', () => {
   assert.equal(cap.encrypted, true, 'frames are encrypted unless it says otherwise');
   assert.equal(clear.frameBytes, cap.frameBytes);
   assert.equal(clear.plaintextBytes, cap.plaintextBytes + TAG_LEN);
+  assert.equal(clear.symbolBytes, cap.symbolBytes + TAG_LEN);
   for (const preset of SIZE_PRESETS) {
     for (const ecc of ECC_LEVELS) {
       assert.equal(frameCapacity(preset.version, ecc, { encrypted: false }).plaintextBytes, frameCapacity(preset.version, ecc).plaintextBytes + TAG_LEN);
@@ -88,13 +92,15 @@ test('presets are distinct and in rising order, with a valid default', () => {
   assert.ok(presetById('no-such-id'));
 });
 
-test('short content is a single frame', () => {
+test('short content is a single frame, carried by the manifest', () => {
   const cap = frameCapacity(20, 'M');
-  const plan = planTransfer(1, cap, 0);
-  assert.equal(plan.count, 1);
-  assert.equal(plan.chunkSize, 1);
-  const full = planTransfer(cap.plaintextBytes - manifestPlaintextLength(0, 0), cap, 0);
-  assert.equal(full.count, 1);
+  assert.deepEqual(planTransfer(1, cap, 0), { count: 1, leadBytes: 1, chunkSize: cap.chunkBytes });
+  // As much as the manifest has room for, with no name: still one frame.
+  const room = cap.plaintextBytes - manifestSymbolLength(0, 0);
+  assert.equal(planTransfer(room, cap, 0).count, 1);
+  assert.equal(planTransfer(room, cap, 0).leadBytes, room);
+  // One byte more: a second frame, and it holds that byte.
+  assert.deepEqual(planTransfer(room + 1, cap, 0), { count: 2, leadBytes: room, chunkSize: cap.chunkBytes });
 });
 
 test('chunks reassemble to the original content', () => {
@@ -102,36 +108,67 @@ test('chunks reassemble to the original content', () => {
   for (const size of [1, 7, 300, 351, 352, 700, 5000, 12345]) {
     const plan = planTransfer(size, cap, 10);
     const assembled = [];
-    for (let i = 0; i < plan.count; i += 1) {
-      assembled.push(Math.max(0, Math.min(plan.chunkSize, size - i * plan.chunkSize)));
+    assembled.push(Math.min(size, plan.leadBytes));
+    for (let i = 1; i < plan.count; i += 1) {
+      const start = plan.leadBytes + (i - 1) * plan.chunkSize;
+      assembled.push(Math.min(plan.chunkSize, size - start));
     }
     assert.equal(assembled.reduce((a, b) => a + b, 0), size, `size ${size}`);
-    assert.ok(assembled.every((n) => n > 0 && n <= plan.chunkSize && n <= cap.chunkBytes), `size ${size}`);
-    assert.equal(plan.count, 1 + Math.ceil(Math.max(0, size - plan.chunkSize) / plan.chunkSize));
+    assert.ok(assembled.every((n) => n > 0 && n <= plan.chunkSize), `size ${size}`);
+    assert.equal(plan.count, size <= plan.leadBytes ? 1 : 1 + Math.ceil((size - plan.leadBytes) / plan.chunkSize));
   }
+});
+
+test('a data symbol carries all the frame has left, which is more than the manifest does', () => {
+  // The manifest spends room on the name and the hash that a data symbol has free; from version 3 it is
+  // no longer cut to the manifest's leftover.
+  const cap = frameCapacity(15, 'H');
+  const plan = planTransfer(1_048_576, cap, 0);
+  assert.equal(plan.leadBytes, cap.plaintextBytes - manifestSymbolLength(0, 0));
+  assert.equal(plan.chunkSize, cap.chunkBytes);
+  assert.ok(plan.chunkSize > plan.leadBytes * 1.3, `${plan.chunkSize} against ${plan.leadBytes}`);
+  // With a name, the manifest carries less still, and the data symbols just as much.
+  const named = planTransfer(1_048_576, cap, 40);
+  assert.ok(named.leadBytes < plan.leadBytes);
+  assert.equal(named.chunkSize, plan.chunkSize);
+  assert.ok(named.count >= plan.count);
+  // What the old cut cost: 1 MiB in these frames took a frame more per 165 than it does now.
+  const old = 1 + Math.ceil((1_048_576 - plan.leadBytes) / plan.leadBytes);
+  assert.ok(plan.count < old * 0.8, `${plan.count} frames against ${old}`);
 });
 
 test('content that needs too many frames is refused', () => {
   const cap = frameCapacity(10, 'M');
-  const maxChunk = cap.plaintextBytes - manifestPlaintextLength(0, 0);
-  assert.throws(() => planTransfer(maxChunk * MAX_FRAMES + 1, cap, 0), (e) => e instanceof CapacityError && e.code === 'TOO_LARGE');
-  assert.doesNotThrow(() => planTransfer(maxChunk * (MAX_FRAMES - 1), cap, 0));
+  const fits = (count) => manifestSymbolLength(0, 0) + (count - 1) * cap.chunkBytes;
+  assert.throws(() => planTransfer(fits(MAX_FRAMES + 1) + 1, cap, 0), (e) => e.code === 'TOO_LARGE');
+  assert.equal(planTransfer(fits(MAX_FRAMES), cap, 0).count, MAX_FRAMES);
 });
 
 test('a long name that leaves no room for data is refused', () => {
   const cap = frameCapacity(10, 'M');
-  assert.throws(() => planTransfer(1000, cap, 255), (e) => e instanceof CapacityError && e.code === 'FRAME_TOO_SMALL');
+  assert.throws(() => planTransfer(1000, cap, 255), (e) => e.code === 'FRAME_TOO_SMALL');
   assert.throws(() => planTransfer(0, cap, 0), RangeError);
   assert.throws(() => planTransfer(-1, cap, 0), RangeError);
 });
 
 test('a CJK-heavy name is cut on a character boundary and still leaves room for data', () => {
   const cap = frameCapacity(10, 'M');
-  const maxName = cap.plaintextBytes - manifestPlaintextLength(0, 0) - MIN_CHUNK_BYTES;
+  const maxName = cap.plaintextBytes - manifestSymbolLength(0, 0) - MIN_CHUNK_BYTES;
   const name = '交易名称报告';
   const bytes = encodeName(name, maxName);
-  assert.ok(bytes.length <= maxName);
+  assert.ok(bytes.length > 0 && bytes.length <= maxName);
   assert.ok(name.startsWith(utf8Decode(bytes)), 'the kept name is a prefix of the original');
   const plan = planTransfer(5000, cap, bytes.length);
-  assert.ok(plan.chunkSize >= MIN_CHUNK_BYTES);
+  assert.ok(plan.leadBytes >= MIN_CHUNK_BYTES);
+});
+
+test('the smallest sizes have no room for a manifest at the stricter levels', () => {
+  // The manifest needs room for its 57 fixed bytes, a name and a first chunk of 64 bytes at the least.
+  for (const [ecc, encrypted] of [['Q', true], ['H', true], ['H', false]]) {
+    assert.throws(() => planTransfer(100, frameCapacity(10, ecc, { encrypted }), 0), (e) => e.code === 'FRAME_TOO_SMALL');
+  }
+  // Without a key, the small size at Q has one byte more than that, with the name cut away to nothing.
+  const clear = frameCapacity(10, 'Q', { encrypted: false });
+  assert.equal(planTransfer(100, clear, 0).leadBytes, MIN_CHUNK_BYTES + 1);
+  assert.throws(() => planTransfer(100, frameCapacity(10, 'H', { encrypted: false }), 0), (e) => e.code === 'FRAME_TOO_SMALL');
 });

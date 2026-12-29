@@ -25,7 +25,7 @@ import { bytesToHex, utf8Encode, wipe } from '../../util/bytes.js';
 import { assetIcon, button, clear, h, icon, setText } from '../dom.js';
 import { formatBytes, formatDuration } from '../format.js';
 import { t } from '../i18n.js';
-import { ECC_OPTIONS, INTERVAL_OPTIONS, PROTECTION_OPTIONS, SIZE_OPTIONS, optionSelect } from '../options.js';
+import { ECC_OPTIONS, INTERVAL_OPTIONS, PROTECTION_OPTIONS, SIZE_OPTIONS, COMPRESSION_OPTIONS, optionSelect } from '../options.js';
 import { createPassphraseField } from '../passphrase-field.js';
 
 const MAX_TEXT_BYTES = 256 * 1024;
@@ -137,7 +137,11 @@ export function createSendView(app, params = {}) {
     app.settings.intervalMs = Number(value);
     refresh();
   }, { label: t('opt.interval.label') });
-  const optionSelects = [sizeSelect, eccSelect, intervalSelect];
+  const compressionSelect = optionSelect(COMPRESSION_OPTIONS, app.settings.compression, (value) => {
+    app.settings.compression = value;
+    refresh();
+  }, { label: t('opt.compression.label') });
+  const optionSelects = [sizeSelect, eccSelect, intervalSelect, compressionSelect];
 
   const summary = h('dl', { class: 'summary', hidden: true });
   const startButton = button(t('send.start'), { variant: 'primary', size: 'lg', iconName: 'send', block: true, disabled: true });
@@ -156,7 +160,7 @@ export function createSendView(app, params = {}) {
       h('div', { class: 'field' }, protectionLabel, protectionSeg),
       clearWarning,
       passphrase.element,
-      h('details', { class: 'options' }, h('summary', { text: t('send.options') }), h('div', { class: 'options__grid' }, field(t('opt.size.label'), sizeSelect), field(t('opt.ecc.label'), eccSelect), field(t('opt.interval.label'), intervalSelect))),
+      h('details', { class: 'options' }, h('summary', { text: t('send.options') }), h('div', { class: 'options__grid' }, field(t('opt.size.label'), sizeSelect), field(t('opt.ecc.label'), eccSelect), field(t('opt.interval.label'), intervalSelect), field(t('opt.compression.label'), compressionSelect))),
       summary,
       startButton,
     ),
@@ -364,6 +368,8 @@ export function createSendView(app, params = {}) {
     const cells = [
       [t('word.protection'), t(protection === 'passphrase' ? 'opt.protection.passphrase' : 'opt.protection.none')],
       [t('send.summary.frames'), String(plan.count)],
+      // With compression on, the frames are counted before anything is compressed: the most it can take.
+      [t('word.compression'), t(app.settings.compression === 'off' ? 'send.summary.compression.off' : 'send.summary.compression.auto')],
       [t('send.summary.chunkTerm'), t('send.summary.chunk', { n: plan.chunkSize })],
       [t('send.summary.qr'), t('send.summary.qrValue', { modules: capacity.modules, ecc: capacity.ecc })],
       [t('send.summary.round'), formatDuration(plan.count * intervalMs)],
@@ -430,6 +436,9 @@ export function createSendView(app, params = {}) {
       // The session gets a copy of its own. Nothing on this page can wipe it
       // from under the transfer, not even this view going away.
       const bytes = content.bytes.slice();
+      // Compression is decided here, once, with the other settings: what the transfer is built from is
+      // all taken down before the first wait.
+      const compress = app.settings.compression !== 'off';
       let session = null;
       try {
         session = encrypted
@@ -440,11 +449,12 @@ export function createSendView(app, params = {}) {
               passphrase: code,
               version,
               ecc,
+              compress,
               // A weak passphrase has been confirmed above, if there was one.
               allowWeakPassphrase: true,
             })
           : // No passphrase was chosen, which the page says plainly. Nothing is encrypted.
-            await SenderSession.create({ kind: content.kind, name: content.name, bytes, version, ecc, allowUnencrypted: true });
+            await SenderSession.create({ kind: content.kind, name: content.name, bytes, version, ecc, compress, allowUnencrypted: true });
       } catch (error) {
         wipe(bytes);
         throw error;

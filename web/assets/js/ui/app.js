@@ -14,7 +14,7 @@ import { createDecoder } from '../qr/decode.js';
 import { h, icon, setText } from './dom.js';
 import { getLang, setLang, t } from './i18n.js';
 import { confirmDialog, createLayers } from './layers.js';
-import { DEFAULT_INTERVAL_MS, DEFAULT_PROTECTION } from './options.js';
+import { DEFAULT_COMPRESSION, DEFAULT_INTERVAL_MS, DEFAULT_PROTECTION } from './options.js';
 import { setSoundEnabled } from './sound.js';
 import { openSettings } from './settings-dialog.js';
 import { openStaging } from './staging-drawer.js';
@@ -32,7 +32,7 @@ const VIEWS = {
 };
 
 /**
- * @type {{ autoWipeMinutes: number, maskOnBlur: boolean, sound: boolean, qrSize: string, ecc: string, intervalMs: number, protection: string, checkTexts: boolean }}
+ * @type {{ autoWipeMinutes: number, maskOnBlur: boolean, sound: boolean, qrSize: string, ecc: string, intervalMs: number, protection: string, compression: string, checkTexts: boolean }}
  */
 export const DEFAULT_SETTINGS = Object.freeze({
   autoWipeMinutes: 15,
@@ -43,6 +43,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   intervalMs: DEFAULT_INTERVAL_MS,
   // No passphrase and nothing encrypted, until the operator chooses otherwise.
   protection: DEFAULT_PROTECTION,
+  // Content that gets smaller is compressed before it is encrypted, until the operator turns it off.
+  compression: DEFAULT_COMPRESSION,
   // A file always waits for its check code; a text waits too only when this is on.
   checkTexts: false,
 });

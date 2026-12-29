@@ -1439,6 +1439,10 @@ a {
   word-break: break-all;
 }
 
+.progress__meta {
+  margin: -2px 0 0;
+}
+
 .progress__track {
   height: 8px;
   overflow: hidden;

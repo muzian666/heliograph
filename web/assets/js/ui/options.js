@@ -15,7 +15,14 @@ export const PROTECTION_OPTIONS = [
 ];
 export const DEFAULT_PROTECTION = PROTECTION_OPTIONS[0][0];
 
+/**
+ * How long each code stays on the screen. A frame the receiver misses is made
+ * up for by a repair frame, so a short interval loses nothing: it only asks
+ * the receiver to read faster than the sender shows. The default is what an
+ * ordinary camera reads at, and the slowest is there for one that cannot keep up at all.
+ */
 export const INTERVAL_OPTIONS = [
+  [50, 'opt.interval.50'],
   [100, 'opt.interval.100'],
   [150, 'opt.interval.150'],
   [250, 'opt.interval.250'],
@@ -23,8 +30,8 @@ export const INTERVAL_OPTIONS = [
   [700, 'opt.interval.700'],
 ];
 
-/** How long each frame stays on screen by default: the slowest setting, for cameras that need the time. */
-export const DEFAULT_INTERVAL_MS = INTERVAL_OPTIONS[INTERVAL_OPTIONS.length - 1][0];
+/** How long each frame stays on screen by default: about ten frames a second. */
+export const DEFAULT_INTERVAL_MS = 100;
 
 export const ECC_OPTIONS = [
   ['L', 'opt.ecc.L'],
@@ -34,6 +41,17 @@ export const ECC_OPTIONS = [
 ];
 
 export const SIZE_OPTIONS = SIZE_PRESETS.map((preset) => [preset.id, `opt.size.${preset.id}`]);
+
+/**
+ * Whether the content is compressed before it is encrypted, as [value, key].
+ * "auto" compresses when that makes the transfer smaller; "off" never does,
+ * for a receiver whose browser cannot undo it.
+ */
+export const COMPRESSION_OPTIONS = [
+  ['auto', 'opt.compression.auto'],
+  ['off', 'opt.compression.off'],
+];
+export const DEFAULT_COMPRESSION = COMPRESSION_OPTIONS[0][0];
 
 export const AUTO_WIPE_OPTIONS = [
   [5, 'opt.autowipe.5'],

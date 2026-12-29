@@ -1,21 +1,21 @@
 /**
- * How much a single QR code can carry, and how a transfer is split into frames.
+ * How much a single QR code can carry, and how a transfer is split into symbols.
  *
- * Frame text is Base45, so the encoder uses QR "alphanumeric mode". Its
+ * Symbol text is Base45, so the encoder uses QR "alphanumeric mode". Its
  * capacity is derived from the number of data codewords of a version and
  * error-correction level; the table below is verified against the vendored
  * encoder for all 160 combinations in the test suite.
  */
 
-import { HEADER_LEN, MIN_PLAINTEXT_LEN, TAG_LEN } from '../protocol/frame.js';
-import { ENCRYPTED_HEADER_LEN, manifestPlaintextLength } from '../protocol/message.js';
+import { HEADER_LEN, TAG_LEN } from '../protocol/frame.js';
+import { CHUNK_LEN_BYTES, SYMBOL_HEADER_LEN, manifestSymbolLength } from '../protocol/symbol.js';
 import { base45MaxBytes } from '../util/base45.js';
 
 export const ECC_LEVELS = Object.freeze(['L', 'M', 'Q', 'H']);
 export const MAX_VERSION = 40;
-/** One index and one count field, both 16-bit. */
+/** One symbol number and one count field: 32 bits and 16. The count bounds the source symbols. */
 export const MAX_FRAMES = 65535;
-/** The manifest must always leave this much room for its lead chunk. */
+/** The manifest must always leave this much room for its lead. */
 export const MIN_CHUNK_BYTES = 64;
 
 /** Data codewords per QR version (index 1-40) and error-correction level (L, M, Q, H). */
@@ -73,7 +73,8 @@ export function frameCapacity(version, ecc, { encrypted = true } = {}) {
   const chars = alphanumericChars(version, ecc);
   const frameBytes = base45MaxBytes(chars);
   const plaintextBytes = frameBytes - HEADER_LEN - (encrypted ? TAG_LEN : 0);
-  if (plaintextBytes < MIN_PLAINTEXT_LEN) throw new RangeError('capacity too small');
+  // Room for a symbol's header and a data symbol's one-byte chunk, at the least.
+  if (plaintextBytes < SYMBOL_HEADER_LEN + CHUNK_LEN_BYTES + 1) throw new RangeError('capacity too small');
   return Object.freeze({
     version,
     ecc,
@@ -82,8 +83,10 @@ export function frameCapacity(version, ecc, { encrypted = true } = {}) {
     chars,
     frameBytes,
     plaintextBytes,
-    /** Largest chunk a data frame can carry. */
-    chunkBytes: plaintextBytes - ENCRYPTED_HEADER_LEN - 2,
+    /** The payload of one symbol: what a source symbol fills with its fields, and a repair symbol with its XOR. */
+    symbolBytes: plaintextBytes - SYMBOL_HEADER_LEN,
+    /** Largest chunk a data symbol can carry. */
+    chunkBytes: plaintextBytes - SYMBOL_HEADER_LEN - CHUNK_LEN_BYTES,
   });
 }
 
@@ -100,15 +103,23 @@ export class CapacityError extends Error {
 }
 
 /**
- * Splits `size` bytes into frames for a capacity and a name length.
- * Returns { count, chunkSize }. Chunk 0 travels inside the manifest frame.
+ * Splits `size` stored bytes into source symbols for a capacity and a name
+ * length. Returns { count, leadBytes, chunkSize }: the manifest symbol (0)
+ * carries the first `leadBytes`, and every other symbol as many as the frame
+ * can hold, the last one perhaps fewer. The two are not the same: the manifest
+ * spends room on the name and the hash that a data symbol has free, and up to
+ * version 2 every chunk was cut to the manifest's leftover. The receiver
+ * concatenates what each symbol says it carries, so it never needed them equal.
+ * @param {number} size stored bytes: after compression, if there is any
+ * @param {ReturnType<typeof frameCapacity>} capacity
+ * @param {number} nameByteLength
  */
 export function planTransfer(size, capacity, nameByteLength) {
   if (!Number.isSafeInteger(size) || size <= 0) throw new RangeError('bad content size');
-  const leadRoom = capacity.plaintextBytes - manifestPlaintextLength(nameByteLength, 0);
+  const leadRoom = capacity.plaintextBytes - manifestSymbolLength(nameByteLength, 0);
   if (leadRoom < MIN_CHUNK_BYTES) throw new CapacityError('FRAME_TOO_SMALL');
-  const chunkSize = Math.min(size, leadRoom);
-  const count = size <= chunkSize ? 1 : 1 + Math.ceil((size - chunkSize) / chunkSize);
+  const leadBytes = Math.min(size, leadRoom);
+  const count = size <= leadBytes ? 1 : 1 + Math.ceil((size - leadBytes) / capacity.chunkBytes);
   if (count > MAX_FRAMES) throw new CapacityError('TOO_LARGE');
-  return { count, chunkSize };
+  return { count, leadBytes, chunkSize: capacity.chunkBytes };
 }

@@ -16,11 +16,12 @@ import {
 import { buildIv, deriveIvPrefix, deriveNonceMask, seal, sha256 } from '../web/assets/js/protocol/cipher.js';
 import { deriveKeyBytes, importAesKey, passwordBytes } from '../web/assets/js/protocol/kdf.js';
 import { KIND, encodeData, encodeManifest, encodeName, manifestPlaintextLength } from '../web/assets/js/protocol/message.js';
+import { manifestSymbolLength } from '../web/assets/js/protocol/symbol.js';
 import { ReceiverSession, LIMITS, TRANSFER_STATE, MAX_PLAINTEXT_BYTES } from '../web/assets/js/protocol/receiver.js';
 import { SenderSession, WeakPassphraseError } from '../web/assets/js/protocol/sender.js';
 import { ECC_LEVELS, SIZE_PRESETS, frameCapacity, planTransfer } from '../web/assets/js/qr/capacity.js';
 import { base45Decode, base45Encode } from '../web/assets/js/util/base45.js';
-import { bytesToHex, randomBytes, utf8Decode, utf8Encode } from '../web/assets/js/util/bytes.js';
+import { bytesToHex, hexToBytes, randomBytes, utf8Decode, utf8Encode } from '../web/assets/js/util/bytes.js';
 import { DEFAULT_SALT, manualFrames } from './helpers/manual-sender.js';
 
 // Test inputs only; these strings are not credentials for anything.
@@ -173,7 +174,9 @@ test('every preset and error-correction level carries the same file', async () =
       const session = await made;
       assert.equal(session.capacity.version, preset.version);
       assert.equal(session.capacity.ecc, ecc);
-      assert.equal(session.chunkSize, frameCapacity(preset.version, ecc).plaintextBytes - 61);
+      // A data symbol carries all the frame has left; the manifest, what its fields leave.
+      assert.equal(session.chunkSize, frameCapacity(preset.version, ecc).chunkBytes);
+      assert.equal(session.leadBytes, frameCapacity(preset.version, ecc).plaintextBytes - manifestSymbolLength(session.nameBytes.length, 0));
       const receiver = new ReceiverSession();
       receiver.setPassphrase(PASSPHRASE);
       const [item] = await feedAll(receiver, session);
@@ -309,9 +312,9 @@ test('tampered frames are refused and the untouched transfer still completes', a
 
   // Frames that are not ours at all, or are damaged, only produce notices, or nothing.
   // The same code, with the bytes that name the protocol version and the key derivation changed.
-  // (Version 2 being the current one, the probe for "newer" is 3.)
+  // (Version 3 being the current one, the probe for "newer" is 4.)
   await receiver.ingestText('https://example.com/');
-  await receiver.ingestText(tampered((f) => { f[3] = 0x03; }));
+  await receiver.ingestText(tampered((f) => { f[3] = 0x04; }));
   await receiver.ingestText(tampered((f) => { f[4] = 0x7f; }));
   await receiver.ingestText(text.slice(0, text.length - 40)); // cut short
   await receiver.ingestText('UCAW50' + text.slice(6).replace(/A/g, 'B'));
@@ -376,8 +379,10 @@ test('no byte of a frame can be changed without the frame being refused', async 
 });
 
 test('frames from an independent implementation are accepted', async () => {
+  // The frames of versions 1 and 2, from the other test sender; version 3 has its own, further down.
   const bytes = randomBytes(3000);
   const { frames, hashHex } = await manualFrames({ kind: KIND.FILE, name: 'manual.bin', bytes, passphrase: PASSPHRASE, version: 10, ecc: 'M' });
+  assert.equal(base45Decode(frames[0])[3], 0x02);
   const receiver = new ReceiverSession();
   receiver.setPassphrase(PASSPHRASE);
   const log = listen(receiver);
@@ -395,6 +400,7 @@ test('frames from an independent implementation are accepted', async () => {
 });
 
 test('a forged transfer fails the final integrity check', async () => {
+  // The frames of versions 1 and 2; a forged transfer of version 3 is further down.
   const bytes = randomBytes(2500);
 
   // Wrong hash in the manifest: every frame is authentic, the whole is not.
@@ -420,8 +426,7 @@ test('a forged transfer fails the final integrity check', async () => {
 
   // A chunk altered behind the manifest's back.
   {
-    const plan = planTransfer(bytes.length, frameCapacity(20, 'M'), 0);
-    const { frames } = await manualFrames({ bytes, passphrase: PASSPHRASE, corruptChunkAt: plan.count - 1 });
+    const { frames } = await manualFrames({ bytes, passphrase: PASSPHRASE, corruptChunkAt: 3 });
     const receiver = new ReceiverSession();
     receiver.setPassphrase(PASSPHRASE);
     const log = listen(receiver);
@@ -568,9 +573,7 @@ test('a whole frame, built from the specification with OpenSSL alone, is accepte
   assert.equal(createHash('sha256').update(current).digest('hex'), '2fd21638473e798aba4a1f6dafadeb6e70d7d8ffeb23641372d0ea9618f47b93');
   const made = await manualFrames({ bytes: new Uint8Array(content), passphrase: PASSPHRASE, version: 10, ecc: 'M' });
   assert.equal(made.frames[0], base45Encode(new Uint8Array(current)), 'the test sender and OpenSSL agree on version 2');
-  const real = await SenderSession.create({ kind: KIND.TEXT, bytes: new Uint8Array(content), passphrase: PASSPHRASE, version: 10, ecc: 'M', saltHex: DEFAULT_SALT });
-  assert.equal(base45Decode(await real.frameText(0))[3], 0x02, 'and so does the real sender');
-  real.dispose();
+  // (The sender of this page makes version 3 symbols, which have a vector of their own.)
   const now = new ReceiverSession();
   now.setPassphrase(PASSPHRASE);
   const received = await now.ingestText(made.frames[0]);
@@ -780,6 +783,7 @@ test('a frame of the other passphrase form never costs a transfer its working ke
 });
 
 test('a transfer that lies about its length ends as a failed one, never as a stuck one', async () => {
+  // Frames of versions 1 and 2, whose chunks may be any length; version 3 has its own test.
   const room = frameCapacity(20, 'M').plaintextBytes;
   const capacity = frameCapacity(20, 'M');
   const salt = randomBytes(16);
@@ -791,7 +795,7 @@ test('a transfer that lies about its length ends as a failed one, never as a stu
     const frames = [];
     for (const [index, plain] of plaintexts.entries()) {
       const nonce = nonceForIndex(index, nonceMask);
-      const header = buildHeader(salt, nonce);
+      const header = buildHeader(salt, nonce, KDF_ID, 0x02);
       frames.push(base45Encode(buildFrame(header, await seal(key, buildIv(ivPrefix, nonce), header, plain), capacity.frameBytes)));
     }
     return frames;
@@ -1109,10 +1113,10 @@ test('a transfer with no passphrase needs none to be read, and is only sent when
   const raw = base45Decode(await session.frameText(0));
   assert.equal(raw[4], KDF_IDS.NONE, 'the frame says that it is not encrypted');
   assert.equal(raw.length, frameCapacity(20, 'M').frameBytes);
-  assert.deepEqual([...raw.subarray(21, 25)], [0, 0, 0, 0], 'the nonce is the frame index, in the clear');
-  // The content is there for anyone to read: after the manifest's fixed 51 bytes, as plain UTF-8.
-  assert.equal(utf8Decode(raw.subarray(HEADER_LEN + 51, HEADER_LEN + 51 + bytes.length)), WALLET_TEXT);
-  assert.ok(!raw.subarray(HEADER_LEN + 51 + bytes.length).some(Boolean), 'and zero padding follows it');
+  assert.deepEqual([...raw.subarray(21, 25)], [0, 0, 0, 0], 'the nonce is the symbol number, in the clear');
+  // The content is there for anyone to read: after the symbol header and the manifest's fixed 51 bytes, as plain UTF-8.
+  assert.equal(utf8Decode(raw.subarray(HEADER_LEN + 57, HEADER_LEN + 57 + bytes.length)), WALLET_TEXT);
+  assert.ok(!raw.subarray(HEADER_LEN + 57 + bytes.length).some(Boolean), 'and zero padding follows it');
 
   // Read by a receiver with no passphrase at all, and by one holding some other passphrase.
   for (const typed of [null, OTHER_PASSPHRASE]) {
@@ -1148,9 +1152,10 @@ test('without a tag to carry, every frame holds that much more, and every QR set
   const bytes = randomBytes(5000);
   const name = 'report.bin';
   const encrypted = await SenderSession.create({ kind: KIND.FILE, name, bytes, passphrase: PASSPHRASE, version: 20, ecc: 'M' });
+  const manifestRoom = manifestSymbolLength(encodeName(name, 200).length, 0);
   const clear = await SenderSession.create({ kind: KIND.FILE, name, bytes, version: 20, ecc: 'M', allowUnencrypted: true });
-  const manifestRoom = manifestPlaintextLength(encodeName(name, 200).length, 0);
-  assert.equal(encrypted.chunkSize, frameCapacity(20, 'M').plaintextBytes - manifestRoom);
+  assert.equal(encrypted.leadBytes, frameCapacity(20, 'M').plaintextBytes - manifestRoom);
+  assert.equal(encrypted.chunkSize, frameCapacity(20, 'M').chunkBytes);
   assert.equal(clear.chunkSize, encrypted.chunkSize + TAG_LEN);
   assert.ok(clear.count <= encrypted.count);
   // Built again, as it is on every loop of the sending screen, a frame is the same bytes.
@@ -1169,7 +1174,8 @@ test('without a tag to carry, every frame holds that much more, and every QR set
         continue;
       }
       const session = await made;
-      assert.equal(session.chunkSize, frameCapacity(preset.version, ecc, { encrypted: false }).plaintextBytes - manifestPlaintextLength(session.nameBytes.length, 0));
+      assert.equal(session.chunkSize, frameCapacity(preset.version, ecc, { encrypted: false }).chunkBytes);
+      assert.equal(session.leadBytes, frameCapacity(preset.version, ecc, { encrypted: false }).plaintextBytes - manifestSymbolLength(session.nameBytes.length, 0));
       const receiver = new ReceiverSession();
       const log = listen(receiver);
       const [item] = await feedAll(receiver, session);
@@ -1192,7 +1198,7 @@ test('an unencrypted frame that does not hold together is dropped, and spoils no
   const room = frameCapacity(20, 'M', { encrypted: false }).plaintextBytes;
   const salt = base45Decode(await session.frameText(0)).subarray(5, 21);
   const forge = (salt, plain, index) =>
-    base45Encode(buildFrame(buildHeader(salt, plainNonceForIndex(index), KDF_IDS.NONE), plain, frameBytes));
+    base45Encode(buildFrame(buildHeader(salt, plainNonceForIndex(index), KDF_IDS.NONE, 0x02), plain, frameBytes));
   const strayManifest = encodeManifest({ count: 1, kind: KIND.TEXT, nameBytes: new Uint8Array(0), size: MAX_PLAINTEXT_BYTES + 1, hash: randomBytes(32), lead: new Uint8Array(8), plaintextLength: room });
   const misplaced = encodeManifest({ count: 2, kind: KIND.TEXT, nameBytes: new Uint8Array(0), size: 8, hash: randomBytes(32), lead: new Uint8Array(8), plaintextLength: room });
   misplaced[0] = 1; // a manifest that claims to be frame 1
@@ -1271,7 +1277,7 @@ test('an authenticated frame fixes the kind of its transfer', async () => {
   const room = frameCapacity(20, 'M', { encrypted: false }).plaintextBytes;
   const forged = base45Encode(
     buildFrame(
-      buildHeader(salt, plainNonceForIndex(1), KDF_IDS.NONE),
+      buildHeader(salt, plainNonceForIndex(1), KDF_IDS.NONE, 0x02),
       encodeData({ index: 1, count: session.count, chunk: randomBytes(100), plaintextLength: room }),
       frameBytes,
     ),
@@ -1319,7 +1325,7 @@ test('a forged unencrypted frame shown before an encrypted transfer\'s first fra
   const frameBytes = frameCapacity(20, 'M').frameBytes;
   const room = frameCapacity(20, 'M', { encrypted: false }).plaintextBytes;
   const forge = (salt, plain, index) =>
-    base45Encode(buildFrame(buildHeader(salt, plainNonceForIndex(index), KDF_IDS.NONE), plain, frameBytes));
+    base45Encode(buildFrame(buildHeader(salt, plainNonceForIndex(index), KDF_IDS.NONE, 0x02), plain, frameBytes));
 
   /** The forged frame first, then every real frame once: only the real transfer arrives. */
   const receive = async (session, bytes, forged) => {
@@ -1382,7 +1388,7 @@ test('a forged clear transfer that is already over does not keep the real frames
   const forge = (hash) =>
     base45Encode(
       buildFrame(
-        buildHeader(salt, plainNonceForIndex(0), KDF_IDS.NONE),
+        buildHeader(salt, plainNonceForIndex(0), KDF_IDS.NONE, 0x02),
         encodeManifest({
           count: 1,
           kind: KIND.TEXT,
@@ -1433,7 +1439,7 @@ test('nothing authenticates an unencrypted frame: the checksum is all there is',
   const log = listen(receiver);
   // One byte of the text changed, with the checksum left as it was: the transfer is refused.
   const changed = base45Decode(frames[0]);
-  changed[HEADER_LEN + 51 + 8] ^= 0x01;
+  changed[HEADER_LEN + 57 + 8] ^= 0x01;
   assert.equal(await receiver.ingestText(base45Encode(changed)), null);
   assert.deepEqual(log.of('error').map((e) => e.payload.code), ['hash-mismatch']);
   assert.deepEqual(log.of('complete'), []);
@@ -1518,7 +1524,7 @@ test('receiver rejects what the frame parser flags as a different protocol', asy
   const receiver = new ReceiverSession();
   receiver.setPassphrase(PASSPHRASE);
   const log = listen(receiver);
-  for (const [offset, value] of [[3, 0x03], [4, 0x03]]) {
+  for (const [offset, value] of [[3, 0x04], [4, 0x03]]) {
     const copy = raw.slice();
     copy[offset] = value;
     await receiver.ingestText(base45Encode(copy));
@@ -1548,37 +1554,52 @@ test('the clear part of a frame leaks nothing about the content', async () => {
   assert.ok(!frames[0].includes('BIN'), 'the file name is not visible in the QR text');
 });
 
-test('the frames do not show the size of the content or the position of a frame', async () => {
+test('the frames do not show the size of the content or the position of a symbol', async () => {
   const capacity = frameCapacity(20, 'M');
   const options = { kind: KIND.TEXT, passphrase: PASSPHRASE, version: 20, ecc: 'M', saltHex: DEFAULT_SALT };
-  const room = capacity.plaintextBytes - 51; // what one frame leaves for the content
+  const room = capacity.plaintextBytes - manifestSymbolLength(0, 0); // what the manifest symbol leaves for the content
+
+  /** The frames of a transfer made with these options, as many as there are source symbols. */
+  const made = async (extra, symbolCount = null) => {
+    const session = await SenderSession.create({ ...options, ...extra });
+    const frames = [];
+    for (let number = 0; number < (symbolCount ?? session.count); number += 1) frames.push(await session.frameText(number));
+    session.dispose();
+    return frames;
+  };
 
   // One byte, or a frame that is almost full: the QR code is filled exactly the same way,
   // and with the same salt the clear part of both frames is identical.
-  const tiny = await manualFrames({ ...options, bytes: new Uint8Array(1) });
-  const nearlyFull = await manualFrames({ ...options, bytes: randomBytes(room) });
-  assert.equal(tiny.frames.length, 1);
-  assert.equal(nearlyFull.frames.length, 1);
-  assert.equal(base45Decode(tiny.frames[0]).length, base45Decode(nearlyFull.frames[0]).length);
-  assert.deepEqual(base45Decode(tiny.frames[0]).subarray(0, HEADER_LEN), base45Decode(nearlyFull.frames[0]).subarray(0, HEADER_LEN));
+  const tiny = await made({ bytes: new Uint8Array(1) });
+  const nearlyFull = await made({ bytes: randomBytes(room) });
+  assert.equal(tiny.length, 1);
+  assert.equal(nearlyFull.length, 1);
+  assert.equal(base45Decode(tiny[0]).length, base45Decode(nearlyFull[0]).length);
+  assert.deepEqual(base45Decode(tiny[0]).subarray(0, HEADER_LEN), base45Decode(nearlyFull[0]).subarray(0, HEADER_LEN));
 
-  // Several frames: all as long as the QR code, the last one too, which holds a short chunk.
-  const many = await manualFrames({ ...options, bytes: randomBytes(room + 300) });
-  assert.equal(many.frames.length, 2);
-  assert.equal(base45Decode(many.frames[1]).length, base45Decode(many.frames[0]).length);
+  // Several symbols: all as long as the QR code, the last one too, which holds a short chunk, and a repair symbol likewise.
+  const many = await made({ bytes: randomBytes(room + 300) }, 3);
+  assert.equal(many.length, 3);
+  assert.equal(base45Decode(many[1]).length, base45Decode(many[0]).length);
+  assert.equal(base45Decode(many[2]).length, base45Decode(many[0]).length);
 
-  // The nonce is not the frame index: the sender uses the transfer's mask to scramble it,
-  // and neighbouring frames end up far apart.
+  // The nonce is not the symbol number: the sender uses the transfer's mask to scramble it,
+  // and neighbouring symbols end up far apart. The mask is worked out here as anywhere.
+  const salt = hexToBytes(DEFAULT_SALT);
+  const key = await importAesKey(await deriveKeyBytes(passwordBytes(PASSPHRASE), salt), 'encrypt');
+  const ivPrefix = await deriveIvPrefix(salt);
+  const nonceMask = await deriveNonceMask(key, ivPrefix);
   const nonceWord = (frame) => {
     const nonce = base45Decode(frame).subarray(21, 25);
     return new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength).getUint32(0);
   };
-  many.frames.forEach((frame, i) => assert.deepEqual(base45Decode(frame).subarray(21, 25), nonceForIndex(i, many.nonceMask)));
-  const first = nonceWord(many.frames[0]);
-  const second = nonceWord(many.frames[1]);
+  // many[2] is the first repair symbol: number 2, past the two sources.
+  many.forEach((frame, i) => assert.deepEqual(base45Decode(frame).subarray(21, 25), nonceForIndex(i, nonceMask)));
+  const first = nonceWord(many[0]);
+  const second = nonceWord(many[1]);
   assert.notDeepEqual([first, second], [0, 1]);
-  assert.ok(Math.abs(first - second) > 0x1000000, `frames 0 and 1 have nonces ${first} and ${second}`);
+  assert.ok(Math.abs(first - second) > 0x1000000, `symbols 0 and 1 have nonces ${first} and ${second}`);
   // Another transfer has another salt, and with it another mask: its first frame is numbered elsewhere.
-  const elsewhere = await manualFrames({ ...options, saltHex: 'ff'.repeat(16), bytes: new Uint8Array(1) });
-  assert.notEqual(nonceWord(elsewhere.frames[0]), first);
+  const elsewhere = await made({ saltHex: 'ff'.repeat(16), bytes: new Uint8Array(1) });
+  assert.notEqual(nonceWord(elsewhere[0]), first);
 });

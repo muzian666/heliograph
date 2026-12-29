@@ -176,8 +176,8 @@ export const STRINGS = Object.freeze({
     zh: '发送',
   },
   'home.send.text': {
-    en: 'Turn text or a file into QR codes that cycle until the other side has received it all. Unencrypted by default; a passphrase on request.',
-    zh: '把文本或文件变成二维码，循环显示，直到对方接收完成。默认不加密，也可以用口令加密。',
+    en: 'Turn text or a file into QR codes that go on until the other side has received it all; frames it misses are made up for. Unencrypted by default; a passphrase on request.',
+    zh: '把文本或文件变成二维码，一直发送到对方接收完成，漏掉的帧会自动补上。默认不加密，也可以用口令加密。',
   },
   'home.receive.title': {
     en: 'Receive',
@@ -216,8 +216,8 @@ export const STRINGS = Object.freeze({
     zh: '扫码',
   },
   'home.steps.3.text': {
-    en: 'Hold it up to the camera; the frames are recognised in any order and rebuild themselves in sequence.',
-    zh: '对准摄像头，多帧内容自动识别段序并循环。',
+    en: 'Hold it up to the camera; the codes are recognised in any order, and any the camera misses are made up for by the ones after them.',
+    zh: '对准摄像头，二维码按任意顺序识别，漏掉的由后面的修复帧补上。',
   },
   'home.steps.4.title': {
     en: 'Compare',
@@ -314,25 +314,45 @@ export const STRINGS = Object.freeze({
     en: 'Frame interval',
     zh: '切换间隔',
   },
+  'opt.interval.50': {
+    en: 'Fastest · about 20 frames/s, needs a sharp camera',
+    zh: '最快 · 约 20 帧/秒，需要高清摄像头',
+  },
   'opt.interval.100': {
-    en: 'Very fast · about 10 frames/s',
-    zh: '很快 · 约 10 帧/秒',
+    en: 'About 10 frames/s · recommended',
+    zh: '约 10 帧/秒 · 推荐',
   },
   'opt.interval.150': {
-    en: 'Fast · about 6 frames/s',
-    zh: '快 · 约 6 帧/秒',
+    en: 'About 6 frames/s',
+    zh: '约 6 帧/秒',
   },
   'opt.interval.250': {
-    en: 'Medium · about 3 frames/s',
-    zh: '中速 · 约 3 帧/秒',
+    en: 'About 4 frames/s',
+    zh: '约 4 帧/秒',
   },
   'opt.interval.400': {
-    en: 'Slow',
-    zh: '慢',
+    en: 'Slow · about 2 frames/s',
+    zh: '慢 · 约 2 帧/秒',
   },
   'opt.interval.700': {
-    en: 'Very slow · recommended for an ordinary camera',
-    zh: '很慢 · 普通摄像头推荐',
+    en: 'Very slow · about 1.4 frames/s',
+    zh: '很慢 · 约 1.4 帧/秒',
+  },
+  'word.compression': {
+    en: 'Compression',
+    zh: '压缩',
+  },
+  'opt.compression.label': {
+    en: 'Compression',
+    zh: '压缩',
+  },
+  'opt.compression.auto': {
+    en: 'Automatic · compresses what gets smaller, before encrypting',
+    zh: '自动 · 加密前先压缩能变小的内容',
+  },
+  'opt.compression.off': {
+    en: 'Off · the receiver needs nothing to undo',
+    zh: '关闭 · 接收端无需解压',
   },
   'opt.autowipe.5': {
     en: '5 minutes',
@@ -437,9 +457,17 @@ export const STRINGS = Object.freeze({
     en: '{modules}×{modules} · ECC {ecc}',
     zh: '{modules}×{modules} · 纠错 {ecc}',
   },
+  'send.summary.compression.auto': {
+    en: 'Automatic · at most this many frames',
+    zh: '自动 · 帧数最多如此',
+  },
+  'send.summary.compression.off': {
+    en: 'Off',
+    zh: '关闭',
+  },
   'send.summary.round': {
-    en: 'Time per round',
-    zh: '每轮用时',
+    en: 'One pass takes',
+    zh: '一遍用时',
   },
   'send.file.tooBig': {
     en: 'The file is too large ({size}); the limit is {max}.',
@@ -561,8 +589,8 @@ export const STRINGS = Object.freeze({
     zh: '正在重新生成二维码…接收端需要从第一帧重新扫描。',
   },
   'stage.options.hint': {
-    en: 'The interval takes effect at once. A smaller size or a stronger error correction is easier to read but carries less per frame, and remakes the codes, so the receiver starts over.',
-    zh: '切换间隔立即生效。改小尺寸或提高纠错级别更容易识别，但每帧承载更少，并且会重新生成二维码，接收端需要重新扫描。',
+    en: 'The interval takes effect at once, and a short one loses nothing: frames the receiver misses are made up for. A smaller size or a stronger error correction is easier to read but carries less per frame, and remakes the codes, so the receiver starts over.',
+    zh: '切换间隔立即生效，调快也不会丢内容：漏掉的帧会由修复帧补上。改小尺寸或提高纠错级别更容易识别，但每帧承载更少，并且会重新生成二维码，接收端需要重新扫描。',
   },
   'stage.pause': {
     en: 'Pause',
@@ -589,16 +617,24 @@ export const STRINGS = Object.freeze({
     zh: '请用接收端的摄像头扫描这个二维码。',
   },
   'stage.hint.cycle': {
-    en: 'The codes cycle. When the receiver says it has received everything, click End the transfer.',
-    zh: '二维码会循环显示。接收端提示「接收完成」后，点击「结束传输」。',
+    en: 'The codes go on until you end the transfer: each frame once, then repair frames that make up for any the receiver missed, so nothing has to wait for a second round. When the receiver says it has received everything, click End the transfer.',
+    zh: '二维码会一直发送，直到你结束传输：先逐帧发送，再用修复帧补上接收端漏掉的帧，不必再等第二遍。接收端提示「接收完成」后，点击「结束传输」。',
   },
   'stage.counter.single': {
     en: '1 frame in total',
     zh: '共 1 帧',
   },
   'stage.counter.multi': {
-    en: 'Frame {index} / {count} · round {round}',
-    zh: '第 {index} / {count} 帧 · 第 {round} 轮',
+    en: 'Frame {index} / {count}',
+    zh: '第 {index} / {count} 帧',
+  },
+  'stage.counter.repair': {
+    en: 'Repair frame {n} · {count} frames in all',
+    zh: '修复帧 {n} · 共 {count} 帧',
+  },
+  'stage.counter.again': {
+    en: 'Frame {index} / {count}, again',
+    zh: '重发第 {index} / {count} 帧',
   },
   'stage.fail.toast': {
     en: 'The codes cannot be shown; end the transfer and try again.',
@@ -662,6 +698,14 @@ export const STRINGS = Object.freeze({
   'receive.progress.waiting': {
     en: '{got} frames in · waiting for the first frame',
     zh: '已收到 {got} 段 · 等待首帧',
+  },
+  'receive.progress.repairs': {
+    en: ' · {n} repair frames',
+    zh: ' · 修复 {n}',
+  },
+  'receive.progress.rate': {
+    en: 'about {n} frames a second',
+    zh: '约 {n} 帧/秒',
   },
   'receive.done.encrypted.file': {
     en: 'Received. Compare the check code with the sending screen; once it matches, the file can be downloaded.',
@@ -731,9 +775,25 @@ export const STRINGS = Object.freeze({
     en: 'A malformed unencrypted code was read and ignored. It does not disturb the transfer being received.',
     zh: '扫到一个不成形的未加密二维码，已忽略。它不影响正在接收的传输。',
   },
+  'notice.clearReset': {
+    en: 'A repair frame in the clear that made no sense was read. An unencrypted transfer is owed nothing, so what it had was given up: the codes have to be shown again from the first frame.',
+    zh: '扫到一个不成形的未加密修复帧。未加密的传输无可信托，已收到的内容被放弃，需要从第一帧重新扫描。',
+  },
+  'notice.repairDiscarded': {
+    en: 'Repair frames that came to nothing were set aside: the two ends may not agree on how repair frames are made. The frames received are kept, and the sender shows each of them again in turn.',
+    zh: '有些修复帧解不出内容，已搁置：两端的修复规则可能不一致。已收到的帧保留，发送端会逐帧重发。',
+  },
   'receive.error.derivationFailed': {
     en: 'Opening the transfer failed; scan it again.',
     zh: '解密准备失败，请重新扫描。',
+  },
+  'receive.error.unsupported-compression': {
+    en: 'This transfer is compressed and this browser cannot undo it. Update the browser, or turn compression off on the sender and send it again.',
+    zh: '这次传输经过压缩，当前浏览器无法解压。请升级浏览器，或在发送端关闭压缩后重新传输。',
+  },
+  'receive.error.decompress-failed': {
+    en: 'The compressed content did not come out the way the manifest says; the transfer has been dropped. Send it again.',
+    zh: '压缩内容与清单不符，已丢弃这次传输。请重新传输。',
   },
   'receive.error.malformed': {
     en: 'The data received is malformed; the transfer has been dropped.',
@@ -990,8 +1050,16 @@ export const STRINGS = Object.freeze({
     zh: '默认切换间隔',
   },
   'settings.interval.desc': {
-    en: 'How long the sending screen stays on each frame. Slow it down if the receiver struggles to read.',
-    zh: '发送端每一帧停留的时间。接收端识别困难时调慢。',
+    en: 'How long the sending screen stays on each code. Frames the receiver misses are made up for by repair frames, so a short interval loses nothing; slow it down only for a camera that cannot read the codes at all.',
+    zh: '发送端每个二维码停留的时间。接收端漏掉的帧会由修复帧补上，所以间隔短也不会丢内容；只有摄像头完全识别不了时才需要调慢。',
+  },
+  'settings.compression.title': {
+    en: 'Compress before sending',
+    zh: '发送前压缩',
+  },
+  'settings.compression.desc': {
+    en: 'Automatic: content that gets smaller is compressed before it is encrypted and cut into codes, so there are fewer of them. The receiver needs a browser that can undo it (Chrome 80, Safari 16.4, Firefox 113 or newer); an older one says that it cannot. Off: nothing is compressed.',
+    zh: '自动：能变小的内容先压缩，再加密、切分成二维码，二维码更少。接收端浏览器需要支持解压（Chrome 80、Safari 16.4、Firefox 113 及以上），旧浏览器会提示无法解压。关闭：不压缩。',
   },
   'settings.note': {
     en: 'These settings last only for this visit. The page uses no cookies, local storage or cache of any kind; a refresh returns everything to the defaults.',

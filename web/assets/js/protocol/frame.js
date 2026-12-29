@@ -1,34 +1,43 @@
 /**
- * Frame container (protocol version 1).
+ * Frame container: the outer layer of what one QR code carries, the same for
+ * every protocol version.
  *
- * A frame is what one QR code carries. Only the first 25 bytes are in the
- * clear, and none of them depends on the content:
+ * Only the first 25 bytes are in the clear, and none of them depends on the
+ * content:
  *
  *   offset  size  field
  *   0       3     magic "QTX"
- *   3       1     protocol version (0x02; 0x01 is still read)
+ *   3       1     protocol version (0x03 is current; 0x02 and 0x01 are still read)
  *   4       1     KDF id (see KDF_IDS: none, or Argon2id, 64 MiB, t=3, p=1, over the passphrase in a given form)
  *   5       16    transfer salt (random, per transfer)
  *   21      4     frame nonce
  *   25      n     AES-256-GCM ciphertext ending with the 16-byte tag, or, when there is no key, the plaintext itself
  *
- * Encrypted frames. The nonce is the frame index put through a permutation
- * that is keyed with the transfer key (see nonceForIndex). Neither end needs
- * to read the index back: the true index travels encrypted. To anyone else
- * the nonce is an opaque label, and neighbouring frames look unrelated. What
- * it cannot hide is how many different QR codes one transfer shows: anyone who
- * watches a whole cycle can count them. The frame count itself travels inside
- * the AEAD, and so does the padding: the plaintext is padded with zero bytes
- * up to the full capacity of the frame before it is encrypted, which leaves
- * no length field to hide and makes every frame of a transfer, the last one
- * included, exactly as long as the QR code can carry. The padding is fixed,
- * so a frame that is encrypted again (see SenderSession) is the same frame.
+ * What the plaintext is depends on the version. From version 3 it is a symbol
+ * (see symbol.js): one of the K source symbols of a transfer, or a repair
+ * symbol made from several of them (see fountain.js). Versions 1 and 2 carried
+ * a frame layout of their own (see message.js), which is still read, so a
+ * sender that has not upgraded can still send in.
+ *
+ * Encrypted frames. The nonce is the symbol number put through a permutation
+ * that is keyed with the transfer key (see nonceForIndex): up to version 2 the
+ * frame index, from version 3 the number of the source or repair symbol.
+ * Neither end needs to read the number back: the true one travels encrypted.
+ * To anyone else the nonce is an opaque label, and neighbouring frames look
+ * unrelated. What it cannot hide is how many different QR codes one transfer
+ * shows: anyone who watches from the first frame to the last can count them.
+ * The number of source symbols itself travels inside the AEAD, and so does
+ * the padding: the plaintext is padded with zero bytes up to the full capacity
+ * of the frame before it is encrypted, which leaves no length field to hide
+ * and makes every symbol of a transfer, the last one included, exactly as
+ * long as the QR code can carry. The padding is fixed, so a symbol that is
+ * encrypted again (see SenderSession) is the same frame.
  *
  * Unencrypted frames (KDF id 0) are for transfers that choose no passphrase.
- * They have the same header and the same plaintext layout, padded the same
- * way, and nothing else: no key, no tag. Anyone who photographs the code can
- * read the content, and anyone can make one. The nonce field is simply the
- * frame index, big-endian, because there is nothing left to hide.
+ * They have the same header and the same plaintext, padded the same way, and
+ * nothing else: no key, no tag. Anyone who photographs the code can read the
+ * content, and anyone can make one. The nonce field is simply the symbol
+ * number, big-endian, because there is nothing left to hide.
  *
  * The 25-byte header is the AEAD's additional authenticated data.
  */
@@ -39,16 +48,21 @@ export const MAGIC = 'QTX';
 /**
  * The protocol version every new frame goes out with.
  *
- * Version 2 lays a frame out exactly as version 1 did. The one thing that
- * changed is what the check code on the sending screen is made from (see
+ * Version 3 carries symbols and repair symbols in place of version 2's frames
+ * (see symbol.js and fountain.js), and its manifest says whether the content
+ * travels compressed. A version 1 or 2 receiver shown a version 3 frame says
+ * that it comes from a newer version; a version 3 receiver reads all three.
+ *
+ * Version 2 laid a frame out exactly as version 1 did. The one thing that
+ * changed was what the check code on the sending screen is made from (see
  * checkcode.js): since version 2 it covers the name, the type and the length
  * of the content as well as the content itself. The receiver has to know
  * which of the two a sender showed, so it reads it here. A version 1
  * receiver shown a version 2 frame says that it comes from a newer version.
  */
-export const PROTOCOL_VERSION = 0x02;
+export const PROTOCOL_VERSION = 0x03;
 /** Every protocol version this build reads, newest first. */
-export const SUPPORTED_VERSIONS = Object.freeze([PROTOCOL_VERSION, 0x01]);
+export const SUPPORTED_VERSIONS = Object.freeze([PROTOCOL_VERSION, 0x02, 0x01]);
 
 /**
  * Whether a frame's protocol version is one this build can read.
@@ -127,7 +141,9 @@ function mix32(x) {
  * then scrambled. It is one-to-one, so distinct frames still get distinct
  * nonces. The scrambling is what a bare XOR would lack: frames 0 to 9 would
  * then have nonces that all sit side by side in one block of sixteen, which
- * shows anyone how the frames are numbered.
+ * shows anyone how the frames are numbered. (`index` is the frame index up to
+ * version 2, the symbol number from version 3; both stay far below 2³², and
+ * the permutation has room for every value there is.)
  */
 export function nonceForIndex(index, mask) {
   if (!Number.isInteger(index) || index < 0 || index > 0xffffffff) throw new RangeError('frame index out of range');

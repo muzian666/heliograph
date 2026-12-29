@@ -3,7 +3,7 @@
  * cookies and no local storage, so a reload returns to the defaults.
  */
 
-import { ECC_OPTIONS, INTERVAL_OPTIONS, PROTECTION_OPTIONS, SIZE_OPTIONS, AUTO_WIPE_OPTIONS, optionSelect } from './options.js';
+import { COMPRESSION_OPTIONS, ECC_OPTIONS, INTERVAL_OPTIONS, PROTECTION_OPTIONS, SIZE_OPTIONS, AUTO_WIPE_OPTIONS, optionSelect } from './options.js';
 import { h } from './dom.js';
 import { t } from './i18n.js';
 import { closeButton, createSwitch } from './layers.js';
@@ -94,6 +94,13 @@ export function openSettings(app, onClose) {
             optionSelect(PROTECTION_OPTIONS, settings.protection, (value) => {
               settings.protection = value;
             }, { label: t('word.protection') }),
+          ),
+          setting(
+            t('settings.compression.title'),
+            t('settings.compression.desc'),
+            optionSelect(COMPRESSION_OPTIONS, settings.compression, (value) => {
+              settings.compression = value;
+            }, { label: t('settings.compression.title') }),
           ),
           setting(
             t('settings.interval.title'),

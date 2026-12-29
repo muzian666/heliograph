@@ -39,6 +39,8 @@ const NOTICE_KEYS = {
   busy: 'notice.busy',
   'derivation-throttled': 'notice.derivationThrottled',
   'malformed-frame': 'notice.malformedFrame',
+  'clear-reset': 'notice.clearReset',
+  'repair-discarded': 'notice.repairDiscarded',
 };
 
 /** The reasons a transfer can be dropped, as keys of the string table. */
@@ -49,6 +51,8 @@ const ERROR_KEYS = {
   'too-large': 'receive.error.tooLarge',
   'size-mismatch': 'receive.error.sizeMismatch',
   'hash-mismatch': 'receive.error.hashMismatch',
+  'unsupported-compression': 'receive.error.unsupported-compression',
+  'decompress-failed': 'receive.error.decompress-failed',
 };
 
 /** Why a picture was not read, as keys of the string table. */
@@ -61,6 +65,8 @@ const SKIPPED_KEYS = {
 const NOTICE_INTERVAL_MS = 8000;
 /** How often the images of one choice are offered, as the camera would show them again. */
 const IMAGE_ATTEMPTS = 3;
+/** How often the page works out how fast the camera is being read. */
+const RATE_EVERY_MS = 1000;
 
 function cameraSupported() {
   return Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function');
@@ -81,6 +87,8 @@ export function createReceiveView(app) {
   let imageJob = null;
   /** The passphrase was reported wrong and has not been cleared since. */
   let rejecting = false;
+  /** The timer that works out how fast the camera is being read, while one is. */
+  let rateTimer = null;
 
   // --- controls ------------------------------------------------------------
 
@@ -114,11 +122,13 @@ export function createReceiveView(app) {
   const status = h('div', { class: 'stack stack--tight' });
   const progressTitle = h('strong');
   const progressCount = h('span', { class: 'mono' });
+  const progressMeta = h('p', { class: 'progress__meta field__hint' });
   const progressBar = h('div', { class: 'progress__bar' });
   const progressBox = h(
     'div',
     { class: 'progress', hidden: true },
     h('div', { class: 'progress__head' }, progressTitle, progressCount),
+    progressMeta,
     h('div', { class: 'progress__track' }, progressBar),
   );
   const results = h('div', { class: 'results' });
@@ -167,6 +177,19 @@ export function createReceiveView(app) {
     renderStatus();
   }
 
+  /** How fast the camera is being read, worked out between two looks a second or so apart. */
+  const rate = { at: 0, reads: 0, value: 0 };
+  function measureRate() {
+    if (!scanner) return;
+    const now = performance.now();
+    if (rate.at) {
+      const perSecond = ((scanner.reads - rate.reads) * 1000) / (now - rate.at);
+      rate.value = rate.value ? rate.value * 0.5 + perSecond * 0.5 : perSecond;
+    }
+    rate.at = now;
+    rate.reads = scanner.reads;
+  }
+
   /** Shows the transfer seen most recently, out of those still being received, and says whether there is any. */
   function renderProgress() {
     const pending = receiver.pending();
@@ -196,6 +219,13 @@ export function createReceiveView(app) {
         ? t('receive.progress.count', { got: transfer.receivedDataFrames, total: transfer.totalDataFrames })
         : t('receive.progress.waiting', { got: transfer.receivedDataFrames }),
     );
+    // Under the count: the repair frames that have come in, and how fast the camera is being read, so that
+    // whoever holds the sender can see whether it is showing codes faster than this camera can take them.
+    const meta = [];
+    if (transfer.repairFrames > 0) meta.push(t('receive.progress.repairs', { n: transfer.repairFrames }));
+    if (rate.value) meta.push(t('receive.progress.rate', { n: rate.value >= 10 ? Math.round(rate.value) : rate.value.toFixed(1) }));
+    setText(progressMeta, meta.join(' · '));
+    setHidden(progressMeta, meta.length === 0);
     progressBar.style.width = `${Math.round(transfer.progress * 100)}%`;
   }
 
@@ -387,6 +417,13 @@ export function createReceiveView(app) {
         return;
       }
       scanner = started;
+      rate.at = 0;
+      rate.reads = 0;
+      rate.value = 0;
+      rateTimer = setInterval(() => {
+        measureRate();
+        renderProgress();
+      }, RATE_EVERY_MS);
     } catch (error) {
       if (disposed) return;
       if (app.settings.sound) playTone('error');
@@ -405,6 +442,8 @@ export function createReceiveView(app) {
     if (!scanner) return;
     scanner.stop();
     scanner = null;
+    if (rateTimer !== null) clearInterval(rateTimer);
+    rateTimer = null;
     setHidden(scanBox, true);
     renderButtons();
     renderEngine(false);
@@ -424,6 +463,8 @@ export function createReceiveView(app) {
 
   function onCameraEnd() {
     scanner = null;
+    if (rateTimer !== null) clearInterval(rateTimer);
+    rateTimer = null;
     setHidden(scanBox, true);
     renderButtons();
     renderEngine(false);

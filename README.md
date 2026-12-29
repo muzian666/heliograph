@@ -14,6 +14,10 @@ Nothing has to be typed on the receiving side unless you choose to protect the t
 
 The typical setting is a controlled trading computer: wallet addresses, identity details, configuration snippets, or small files need to be brought in from the outside,
 while the machine itself is offline with storage devices disabled. QR codes are a one-way optical channel; no network is ever involved.
+The channel is one-way in both senses: the sender never learns what the receiver got. So from protocol version 3 the codes are not
+merely looped — after the frames of the content the sender goes on to **repair frames**, each of which makes up for a frame the
+camera missed, and the receiver is done a few percent past the frames it needed, however many it lost. Content that gets smaller is
+**compressed** before it is encrypted, so text takes a fraction of the codes.
 
 The name comes from the **heliograph**, the nineteenth-century device that sent messages between hilltops with flashes of reflected sunlight.
 Here the flashes are QR codes on a screen, and what they cross is not a valley but the air gap.
@@ -109,14 +113,18 @@ only — a refresh returns to the browser's language.
 4. When a passphrase is short or weak, the page shows an estimated strength under the passphrase field and asks for one more confirmation
    after you press "Start transfer"; after confirming, the transfer goes ahead anyway. An input made only of symbols,
    without a single letter or digit, does not count as a passphrase.
-5. Press "Start transfer". The QR codes **loop until you press "End transfer"** — the channel is one-way,
-   the sender cannot know whether the receiver has finished; watch the receiver's screen.
+5. Press "Start transfer". The QR codes **go on until you press "End transfer"** — the channel is one-way,
+   the sender cannot know whether the receiver has finished; watch the receiver's screen. The frames of the content are shown once each,
+   then repair frames follow that make up for any the camera missed, so a missed frame never has to wait for a second round.
 6. If the receiver struggles, change the settings **while the codes are shown**: the frame interval, the QR size and the error-correction
-   level are on the sending screen itself. The interval takes effect at once. A size or a level changes what one frame can carry, so the
+   level are on the sending screen itself. The interval takes effect at once, and a short one loses nothing (what the camera misses is
+   made up for), so lower it only if the receiver cannot read the codes at all. A size or a level changes what one frame can carry, so the
    codes are made anew, under a fresh salt: the receiver sees a new transfer and has to scan it from its first frame.
+7. Compression is on by default ("Automatic"): content that gets smaller is compressed before it is encrypted, so there are fewer
+   codes. Turn it off for a receiver whose browser is too old to undo it; that receiver says so at its first frame.
 
-The page opens with the settings an ordinary camera can keep up with: a 77×77 code, error correction H and 700 ms per frame.
-The content's **check code** is displayed on screen at the same time; the receiver must match it. It is the first and last 8 hex digits
+The page opens with the settings an ordinary camera can keep up with: a 77×77 code, error correction H and 100 ms per frame (about ten
+frames a second). The content's **check code** is displayed on screen at the same time; the receiver must match it. It is the first and last 8 hex digits
 of a SHA-256 over the content's hash, its name, its type and its length, so a transfer that differs in any of these cannot pass as this one.
 
 ### Receiving
@@ -124,7 +132,9 @@ of a SHA-256 over the content's hash, its name, its type and its length, so a tr
 1. Pick "Receive" on the home page, press "Start scanning", and point the camera at the sender's QR codes.
 2. A transfer that is not encrypted needs nothing more. For an encrypted one, type the passphrase shown on the sender's screen and press Enter to confirm.
    Scanning first and typing the passphrase later also works. Any letter case is fine; spaces and symbols may be omitted.
-3. Multi-frame content is split into segments, deduplicated, and reassembled out of order automatically; scanning the same frame twice is harmless.
+3. Multi-frame content is split into segments, deduplicated, and reassembled out of order automatically; scanning the same frame twice is harmless,
+   and a frame the camera missed is made up for by the repair frames that follow. The progress line shows how many repair frames have come in and
+   how fast the camera is being read, so whoever holds the sender can see whether it is showing codes faster than this camera can take them.
    A wrong passphrase reports "incorrect passphrase"; just enter it again. Codes forged with a transfer's salt are reported the same way,
    once; the transfer's own frames then clear the report by themselves.
 4. Once everything that is being received has arrived, the camera is released on its own and stays off until "Start scanning" is pressed
@@ -145,9 +155,22 @@ What has arrived is in the staging area and stays.
 
 ### Version compatibility
 
-Two things changed in the frames over time.
+Three things changed in the frames over time.
 
-**The check code (protocol version 2, the current one).** It now covers the file name, the type and the length as well as the content, and asks
+**Repair frames and compression (protocol version 3, the current one).** The frames carry symbols instead of the old frames,
+followed by repair symbols that make up for lost ones, and the content may travel compressed. A receiver of version 1 or 2 cannot
+read version 3 frames at all; a receiver of version 3 reads all three:
+
+| Sender | Receiver | Result |
+| --- | --- | --- |
+| Current | Current | Repair frames make up for lost ones; compression on by default |
+| Before protocol version 3 | Current | Receiving works as it did: the old frames are read by their own rules |
+| Current | Before protocol version 3 | The old receiver reports that the codes "come from a newer version" and receives nothing; upgrade the receiver first |
+
+A compressed transfer also needs a receiver whose browser can undo it (Chrome 80, Safari 16.4, Firefox 113 or newer); an older one
+refuses the transfer at its first frame and says why, and the sender turns compression off.
+
+**The check code (protocol version 2).** It covers the file name, the type and the length as well as the content, and asks
 for 8 characters at each end instead of 4. The frame header says which version made it:
 
 | Sender | Receiver | Result |
@@ -219,8 +242,10 @@ The details, the threat model, and the complete protocol specification are in [d
 - **Stray codes cost the receiver little.** Keys are derived one at a time and at most 8 a minute. A frame that does not open is reported as a wrong
   passphrase once, and the key is kept: the transfer's own frames pick it up again without anyone typing anything. A transfer that has proved nothing
   is forgotten after two minutes without one of its frames, and makes room for a new one when the table is full.
-- **What a bystander can see in an encrypted transfer:** the QR code size and error correction level, how many distinct codes one transfer has (count one loop),
-  and timing. Not the content type, the file name, or the content length. Frame order is hidden behind a 32-bit mask rather than exposed directly;
+- **What a bystander can see in an encrypted transfer:** the QR code size and error correction level, how many codes were shown and for how
+  long (which bounds the content size from above), and timing. Not the content type, the file name, or the content length; and since
+  version 3 not the number of frames either, because the sender no longer loops — the frames of the content and the repair frames after
+  them look alike, and the count travels inside the seal. Frame order is hidden behind a 32-bit mask rather than exposed directly;
   the mask does not resist brute force, though order itself carries no content. In an unencrypted transfer they can see everything.
 - **The check code exists for a human to confirm "what was received is what was sent".** It is the first and last 8 hex digits of a SHA-256 over
   the content's hash, the file name, the type and the length. It guards against picking up the wrong transfer, scanning the wrong thing, and
@@ -235,19 +260,22 @@ The details, the threat model, and the complete protocol specification are in [d
 
 | QR size | Version | Modules | Payload per frame at error correction M, with a passphrase | Without one |
 | --- | --- | --- | --- | --- |
-| Small | 10 | 57×57 | 115 B | 131 B |
-| Medium (default) | 15 | 77×77 | 308 B | 324 B |
-| Large | 20 | 97×97 | 554 B | 570 B |
-| Extra large | 26 | 121×121 | 936 B | 952 B |
-| Maximum | 40 | 177×177 | 2168 B | 2184 B |
+| Small | 10 | 57×57 | 158 B | 174 B |
+| Medium (default) | 15 | 77×77 | 351 B | 367 B |
+| Large | 20 | 97×97 | 597 B | 613 B |
+| Extra large | 26 | 121×121 | 979 B | 995 B |
+| Maximum | 40 | 177×177 | 2211 B | 2227 B |
 
 - The error correction level is selectable among L / M / Q / H; higher levels survive more damage but carry less per frame.
   An unencrypted frame carries 16 bytes more than an encrypted one, because it has no authentication tag.
   The "Small" size lacks capacity at Q or H with a passphrase, and at H without one, so it cannot be used there.
-- The defaults are chosen for a camera that is not sharp: Medium (77×77), error correction H and 700 ms per frame. That is about 120 bytes
-  per frame with a passphrase (138 without), roughly 170–200 B/s, so a 1 MB file takes about an hour and a half. A larger code, a lower
-  error correction or a shorter interval is faster and asks more of the camera; all three can be changed on the sending screen while the codes are shown.
-  This tool is built for addresses, keys, configuration, and small files — not large ones.
+- The defaults are chosen for a camera that is not sharp: Medium (77×77), error correction H and 100 ms per frame. That is about 165 bytes
+  per frame with a passphrase (181 without), ten frames a second: a 1 MB file is 6356 frames, about ten and a half minutes if the camera
+  misses nothing and about seventeen if it misses a third of them (183 KB of text was received in 24 seconds that way in a real browser).
+  A larger code carries far more: at the Maximum size with error correction L (2.8 KB a frame) the same megabyte is 373 frames, about a
+  minute; text that compresses takes a fraction of that again (in the browser run, 183 KB of text went from 1137 frames to 132).
+  All three — size, level and interval — can be changed on the sending screen while the codes are shown.
+  This tool is built for addresses, keys, configuration, and small-to-medium files.
 - Per-transfer caps: 256 KiB of text, 64 MB per file, at most 65535 frames. File names run at most 120 characters; the excess is truncated.
 - The staging area holds at most 20 items and 256 MB in total.
 - Images are read 10 at a time, as PNG, JPEG, GIF, BMP or WebP of up to 80 megapixels and 64 MB each.
@@ -262,10 +290,12 @@ make all checksums     # three static binaries (this machine, linux/amd64, linux
 npm run verify:vendor  # verify every third-party file
 ```
 
-The Node suite totals 186 cases covering the protocol in both kinds of transfer, QR encoding and decoding, the capacity table, the passphrase policy, the check code,
+The Node suite totals 241 cases covering the protocol in both kinds of transfer and all three versions, the repair coding under
+loss, compression, QR encoding and decoding, the capacity table, the passphrase policy, the check code,
 receive sessions, image decoding, and UI flows; the Go tests cover the static server's behaviour and response headers, plus "the binary's contents are byte-for-byte identical to the source directory".
 The protocol also ships a set of **interoperability test vectors**: key derivation for both passphrase forms was cross-checked against Go's `x/crypto/argon2`,
-and a whole frame of each kind, encrypted and unencrypted, of protocol versions 1 and 2, can be rebuilt from the specification alone.
+a whole frame of each kind, encrypted and unencrypted, of protocol versions 1, 2 and 3, can be rebuilt from the specification alone, and the
+repair rows a salt and a number draw are pinned.
 
 ## Directory layout
 
@@ -274,11 +304,11 @@ cmd/helio/            server entry point
 internal/server/      static file server and security response headers
 embed.go              embeds web/ into the binary (the application's own files only)
 web/                  the web application, vanilla ES modules
-  assets/js/protocol/ frame format, cryptography, passphrase policy, send/receive sessions
+  assets/js/protocol/ frame format, symbols, repair coding, compression, cryptography, passphrase policy, send/receive sessions
   assets/js/qr/       capacity computation, encoding and rendering, camera and image decoding
   assets/js/ui/       the interface
   assets/js/core/     staging area
-  vendor/             third-party libraries and their verification manifest
+vendor/             third-party libraries and their verification manifest
 deploy/helio.service  systemd unit file
 tests/                Node tests
 tools/                third-party library verification tools
@@ -297,6 +327,25 @@ in [`web/vendor/MANIFEST.json`](web/vendor/MANIFEST.json).
 | [@noble/hashes](https://github.com/paulmillr/noble-hashes) | 2.5.0 | MIT | Argon2id key derivation |
 
 ## Verification status
+
+**On the build of 2026-12-29, protocol version 3** (headless Chrome 159, two instances — one showing the codes, one reading them through a
+camera simulated by a canvas-fed stream installed before any of the page's own code ran; no physical camera, nothing downloaded, clipboard untouched):
+
+- **Repair frames make up for lost ones.** With every third code skipped by the camera, sources and repairs alike, an encrypted
+  92-frame text arrived 17.9 s after the scan began, by which time the sender had shown 180 codes (77 of them repair frames); with three
+  frames in four kept and the camera reading at 10 codes/s against a sender at 20, it arrived in 14.1 s.
+- **Dense codes at speed.** 183 KB of text as 67 frames of the largest code (177×177, L), unencrypted, a third lost: received in 10.2 s.
+  The sender changed its codes at 19.9 to 20.0 a second on the 50 ms interval, and at 10.0 on the 100 ms interval, for the 77×77
+  and the 177×177 codes alike; the receiver read the camera at 26 to 28 frames a second.
+- **Compression.** The same 183 KB of text with compression on went out as 132 frames instead of 1137 and arrived in 24.4 s with a
+  third lost.
+- **Nothing lost, nothing more.** With the camera missing nothing, an 84-frame text arrived after 86 codes (two repairs) in 8.5 s.
+- The receiving page showed the repair frames it had taken in and its reading rate; neither page threw anything or logged an error.
+  Each item carried the check code of the sending screen.
+
+Not exercised in the browser on this build: a file picked through the file chooser (text areas were used), Firefox's built-in decoder,
+a physical camera or a phone, and the iOS application, which has no version 3 of its own yet and will report these codes as coming
+from a newer version until it is ported.
 
 **On the build of 2026-12-24** (Chromium-based in-app browser, camera simulated by a canvas-fed stream, no physical camera, nothing downloaded, clipboard untouched):
 
@@ -336,4 +385,4 @@ wrong check codes being rejected, and the hardened systemd unit running correctl
 
 **Not yet verified:** physical cameras and real phone browsers; Firefox (the built-in decoder path is covered by automated tests only);
 the systemd service on a real Ubuntu host; real x86_64 hardware (the amd64 binary ran under instruction emulation in an arm64 container);
-real clipboard writes. The project has also not been through an independent third-party security audit.
+real clipboard writes; the iOS application against version 3 frames. The project has also not been through an independent third-party security audit.

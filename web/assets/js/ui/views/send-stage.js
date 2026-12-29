@@ -1,8 +1,22 @@
 /**
- * The sending stage: a full-screen QR code that cycles through the frames of
- * a transfer until the user ends it. The channel is one-way, so the sender
+ * The sending stage: a full-screen QR code that goes through the symbols of a
+ * transfer until the user ends it. The channel is one-way, so the sender
  * cannot know when the receiver is done; the receiver confirms on its own
- * screen and the operator stops the loop here.
+ * screen and the operator stops it here.
+ *
+ * What is shown, and in what order, is laid down in protocol/schedule.js: the
+ * source symbols once each, then repair symbols without end, with a source
+ * coming round now and then. So a frame the receiver misses is not waited
+ * for: the repair symbols that follow make up for it, and the receiver is
+ * done a few percent past the frames it needed, whatever it lost.
+ *
+ * The codes are built ahead of the screen. Making a QR code is pure work on
+ * the page's own thread (the page promises to use no worker), and a dense
+ * code takes tens of milliseconds; built as it was shown, that work would set
+ * the pace. So a few codes are kept ready, each made between two displays,
+ * and the screen changes exactly when the interval says while the queue has
+ * one, and waits otherwise: a slow machine shows each code a little longer
+ * rather than missing its turn.
  *
  * The frame interval, the QR size and the error-correction level can be
  * changed while the codes are shown, for a receiver that struggles. The
@@ -15,6 +29,7 @@
 import { CHECK_CODE_CHARS } from '../../protocol/checkcode.js';
 import { KIND } from '../../protocol/message.js';
 import { SenderSession } from '../../protocol/sender.js';
+import { symbolAt, symbolNumber } from '../../protocol/schedule.js';
 import { SIZE_PRESETS, presetById } from '../../qr/capacity.js';
 import { buildMatrix } from '../../qr/matrix.js';
 import { drawMatrix, pixelsPerModule } from '../../qr/render.js';
@@ -37,6 +52,8 @@ const FOOT_LEAST = 120;
 const FOOT_SHORT = 220;
 /** A window narrower than this many CSS pixels is a phone held upright, or as narrow as one. */
 const PHONE_SIDE = 600;
+/** How many codes are made ahead of the screen. */
+const LOOK_AHEAD = 4;
 
 /**
  * How the window is shared out between the code and the foot.
@@ -79,17 +96,29 @@ export function createSendStageView(app, params) {
   // Without a passphrase nothing is encrypted: the codes say so, and so does this screen.
   const encrypted = session.encrypted;
   if (pinId) app.staging.pin(pinId);
-  let index = 0;
-  let round = 1;
   let running = true;
   let paused = false;
-  let timer = null;
   let shown = 0;
   let matrix = null;
   let passRevealed = false;
   let hashRevealed = false;
   let fullscreen = false;
   let replanToken = 0;
+
+  // --- the sequence, built ahead of the screen --------------------------------
+  /** Where the screen is in the sequence: how many symbols it has shown. */
+  let position = 0;
+  /** How many symbols of the sequence have been made into codes. */
+  let built = 0;
+  /** Codes made and waiting to be shown, in order. */
+  const ready = [];
+  let making = false;
+  /** When the next code is due on the screen. */
+  let dueAt = 0;
+  /** The screen's refresh asked for, or the timer that stands in for it. */
+  let frame = null;
+  /** The timer that makes the next code once the page has had its turn. */
+  let maker = null;
 
   const canvases = [
     h('canvas', { class: 'stage__canvas', role: 'img', 'aria-label': encrypted ? t('stage.aria.encrypted') : t('stage.aria.plain') }),
@@ -249,7 +278,15 @@ export function createSendStageView(app, params) {
 
   function renderCounter() {
     const count = session.count;
-    setText(counter, count === 1 ? t('stage.counter.single') : t('stage.counter.multi', { index: index + 1, count, round }));
+    if (count === 1) {
+      setText(counter, t('stage.counter.single'));
+      return;
+    }
+    // What the screen shows: a source symbol the first time round, a repair symbol, or a source again.
+    const shownAt = symbolAt(count, Math.max(0, position - 1));
+    if (position <= count) setText(counter, t('stage.counter.multi', { index: position, count }));
+    else if (shownAt.kind === 'repair') setText(counter, t('stage.counter.repair', { n: shownAt.number + 1, count }));
+    else setText(counter, t('stage.counter.again', { index: shownAt.number + 1, count }));
   }
 
   function renderPaused() {
@@ -264,45 +301,92 @@ export function createSendStageView(app, params) {
     densityWarn.hidden = !matrix || pixelsPerModule(matrix, qrSize()) >= 2;
   }
 
-  async function show(frameIndex) {
+  /** The next code of the sequence, made and put with the others that are ready. */
+  async function makeOne() {
     const target = session;
-    const nextMatrix = buildMatrix(await target.frameText(frameIndex), target.capacity.ecc);
+    // A transfer of one symbol has nothing else to show: repair symbols have nothing to mend.
+    if (target.count === 1 && built >= 1) return;
+    const at = symbolAt(target.count, built);
+    const text = await target.frameText(symbolNumber(target.count, built));
+    const made = buildMatrix(text, target.capacity.ecc);
     // The transfer was ended, or its frames were remade while this one was being built.
     if (!running || target !== session) return;
-    matrix = nextMatrix;
-    index = frameIndex;
-    if (!paused) {
-      const next = 1 - shown;
-      draw(canvases[next], matrix);
-      canvases[shown].hidden = true;
-      canvases[next].hidden = false;
-      shown = next;
-    }
-    renderDensity();
-    renderCounter();
+    ready.push({ at, matrix: made });
+    built += 1;
   }
 
-  function schedule() {
-    if (!running || paused) return;
-    timer = setTimeout(tick, app.settings.intervalMs);
-  }
-
-  async function tick() {
-    if (!running || paused) return;
-    const next = (index + 1) % session.count;
-    if (next === 0) round += 1;
+  /** Keeps the ready codes up to the mark, one at a time and between displays, for as long as there is a place for one. */
+  async function fill() {
+    maker = null;
+    if (making || !running || ready.length >= LOOK_AHEAD) return;
+    making = true;
     try {
-      await show(next);
+      await makeOne();
     } catch {
+      making = false;
       fail();
       return;
     }
-    schedule();
+    making = false;
+    if (!running || ready.length >= LOOK_AHEAD) return;
+    // A moment to the page first, so that what is due on the screen is never kept waiting for the next code.
+    maker = setTimeout(fill, 0);
+  }
+
+  /** Puts the next ready code on the screen. */
+  function present() {
+    const next = ready.shift();
+    if (!next) return false;
+    matrix = next.matrix;
+    position += 1;
+    if (!paused) {
+      const other = 1 - shown;
+      draw(canvases[other], matrix);
+      canvases[shown].hidden = true;
+      canvases[other].hidden = false;
+      shown = other;
+    }
+    renderDensity();
+    renderCounter();
+    return true;
+  }
+
+  /** The screen's own clock: once a refresh, the next code goes up when its interval has passed and it is ready. */
+  function beat() {
+    frame = null;
+    if (!running || paused) return;
+    const interval = app.settings.intervalMs;
+    const now = performance.now();
+    if (now >= dueAt && present()) {
+      // The next code is due one interval after this one was, not after the drawing of it; a long
+      // stall (a slow machine, a hidden window) resynchronises rather than bursts.
+      dueAt = dueAt > 0 && now - dueAt <= interval ? dueAt + interval : now + interval;
+      void fill();
+    }
+    arm();
+  }
+
+  function arm() {
+    if (!running || paused || frame !== null) return;
+    // The screen's refresh where there is one; by the interval itself where the page has none (the test stand-ins).
+    frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(beat) : setTimeout(beat, app.settings.intervalMs);
+  }
+
+  function disarm() {
+    if (frame !== null) {
+      if (typeof requestAnimationFrame === 'function') cancelAnimationFrame(frame);
+      else clearTimeout(frame);
+      frame = null;
+    }
+    if (maker !== null) {
+      clearTimeout(maker);
+      maker = null;
+    }
   }
 
   /**
    * Makes the frames anew for the QR size and the error-correction level
-   * chosen on this screen. The old codes keep cycling until the new ones are
+   * chosen on this screen. The old codes keep going until the new ones are
    * ready.
    */
   async function replan() {
@@ -324,13 +408,14 @@ export function createSendStageView(app, params) {
         passphrase: encrypted ? passphraseText : null,
         version,
         ecc,
+        compress: app.settings.compression !== 'off',
         allowWeakPassphrase: true,
         allowUnencrypted: !encrypted,
       });
     } catch {
       app.toast(t('stage.fail.toast'), 'danger');
     }
-    // Ended, or changed again, while the new codes were being made: these are not the ones to show.
+    // Ended, or changed again, while the new frames were being made: these are not the ones to show.
     if (!running || token !== replanToken) {
       next?.dispose();
       return;
@@ -343,24 +428,28 @@ export function createSendStageView(app, params) {
       eccSelect.value = session.capacity.ecc;
       return;
     }
-    clearTimeout(timer);
+    disarm();
+    ready.length = 0;
+    built = 0;
+    position = 0;
+    dueAt = 0;
     session.dispose();
     session = next;
     // What worked for this receiver is what the next transfer starts with.
     app.settings.qrSize = sizeSelect.value;
     app.settings.ecc = ecc;
     matrix = null;
-    round = 1;
     renderIdentity();
     renderShape();
-    show(0).then(schedule, fail);
+    void fill();
+    arm();
   }
 
   /** The codes can no longer be shown: stop, rather than freeze on a stale frame. */
   function fail() {
     if (!running) return;
     running = false;
-    clearTimeout(timer);
+    disarm();
     for (const canvas of canvases) canvas.hidden = true;
     app.toast(t('stage.fail.toast'), 'danger');
   }
@@ -368,11 +457,12 @@ export function createSendStageView(app, params) {
   function setPaused(next) {
     if (!running || paused === next || session.count === 1) return;
     paused = next;
-    clearTimeout(timer);
+    disarm();
     renderPaused();
     if (!paused) {
-      // Resume on the frame the receiver was last shown, so none is skipped.
-      show(index).then(schedule, fail);
+      // The next code goes up at once; none was skipped meanwhile, as the sequence only moves when a code is shown.
+      dueAt = 0;
+      arm();
     }
   }
 
@@ -415,7 +505,8 @@ export function createSendStageView(app, params) {
   renderShape();
   renderPass();
   renderPaused();
-  show(0).then(schedule, fail);
+  void fill();
+  arm();
 
   return {
     element,
@@ -425,7 +516,7 @@ export function createSendStageView(app, params) {
     },
     unmount() {
       running = false;
-      clearTimeout(timer);
+      disarm();
       window.removeEventListener('resize', redraw);
       document.removeEventListener('keydown', onKey);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
@@ -436,6 +527,7 @@ export function createSendStageView(app, params) {
         canvas.width = 0;
         canvas.height = 0;
       }
+      ready.length = 0;
       session.dispose();
       if (bytes) wipe(bytes);
       if (pinId) app.staging.unpin(pinId);

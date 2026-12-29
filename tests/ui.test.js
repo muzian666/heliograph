@@ -25,13 +25,18 @@ import {
   headerButton,
   openDevice,
   overlay,
+  readMoreCodes,
+  receivedItem,
   sendText,
   sha256Hex,
   signature,
   space,
   squeezed,
+  startCamera,
+  stopCamera,
   textIn,
   type,
+  verifyWith,
   waitFor,
 } from './helpers/drive.js';
 
@@ -113,12 +118,13 @@ test('the shell starts on the home view and moves between the directions', (t) =
 });
 
 test('the page opens with the settings an ordinary camera can keep up with', (t) => {
-  const device = openDevice();
+  const device = openDevice({ compression: 'auto' });
   t.after(() => device.environment.dispose());
   const { app, document } = device;
   assert.equal(app.settings.qrSize, 's', 'a 77×77 code, the size shown as "中"');
   assert.equal(app.settings.ecc, 'H', 'the strongest error correction');
-  assert.equal(app.settings.intervalMs, 700, 'the slowest frame interval');
+  assert.equal(app.settings.intervalMs, 100, 'about ten frames a second: what is missed is made up for');
+  assert.equal(app.settings.compression, 'auto', 'what gets smaller is compressed, until the operator turns it off');
   click(document.querySelector('#main .choice'));
   const view = document.querySelector('#main .view');
   assert.deepEqual(
@@ -126,12 +132,13 @@ test('the page opens with the settings an ordinary camera can keep up with', (t)
     [
       ['二维码尺寸', 's', '中·77×77，普通摄像头推荐'],
       ['纠错级别', 'H', 'H·纠错最强，推荐'],
-      ['切换间隔', '700', '很慢·普通摄像头推荐'],
+      ['切换间隔', '100', '约10帧/秒·推荐'],
+      ['压缩', 'auto', '自动·加密前先压缩能变小的内容'],
     ],
   );
   headerButton(document, 'btn-settings');
   const dialog = document.querySelector('#layer-root .dialog');
-  assert.deepEqual([...dialog.querySelectorAll('select')].map((select) => select.value), ['15', 's', 'H', 'none', '700']);
+  assert.deepEqual([...dialog.querySelectorAll('select')].map((select) => select.value), ['15', 's', 'H', 'none', 'auto', '100']);
 });
 
 test('wipe with nothing to destroy says so instead of asking', (t) => {
@@ -295,7 +302,11 @@ test('the frame interval, the QR size and the error correction can be changed wh
   assert.deepEqual(selects.map((select) => select.getAttribute('aria-label')), ['二维码尺寸', '切换间隔', '纠错级别']);
   assert.deepEqual([selects[0].value, selects[2].value], ['s', 'H'], 'they open on what the transfer was started with');
   assert.ok(textIn(document.querySelector('.stage__options-hint')).includes('重新生成二维码'), 'and say what changing the size does');
-  const total = () => Number(squeezed(document.querySelector('.stage__counter')).match(/\/(\d+)帧/)[1]);
+  const total = () => {
+    const text = squeezed(document.querySelector('.stage__counter'));
+    const found = text.match(/\/(\d+)帧/);
+    return Number(found ? found[1] : text.match(/共(\d+)帧/)[1]);
+  };
   const regenerate = async (select, value, fewer) => {
     const before = total();
     select.value = value;
@@ -345,11 +356,12 @@ test('the frame interval, the QR size and the error correction can be changed wh
   assert.equal(app.settings.intervalMs, 150);
   assert.equal(selects[1].value, '150');
   // A transfer of one frame has nothing to re-plan in size, and its pause control stays away.
+  // (15 ms is no interval on the list, so the select shows the first: the fastest.)
   click(document.querySelector('.stage__controls .btn--danger'));
   await sendText(device, 'one frame');
   assert.equal(document.querySelector('.stage__controls button').hidden, true);
   const again = [...document.querySelectorAll('.stage__options select')];
-  assert.deepEqual([again[0].value, again[1].value, again[2].value], ['m', '100', 'L'], 'the new transfer opens on the settings the last one ended with');
+  assert.deepEqual([again[0].value, again[1].value, again[2].value], ['m', '50', 'L'], 'the new transfer opens on the settings the last one ended with');
   again[0].value = 'xl';
   again[0].dispatchEvent(new StandInEvent('change', { bubbles: true }));
   assert.equal(document.querySelector('.stage__regenerating').hidden, false);
@@ -371,6 +383,74 @@ test('the frame interval, the QR size and the error correction can be changed wh
   assert.equal(app.hasWork(), false);
   assert.equal(app.settings.qrSize, 'xl', 'a change that never completed is not a setting');
 });
+
+test('after the frames of the transfer the screen goes on to repair frames, and says so', async (t) => {
+  const device = openDevice();
+  t.after(() => device.environment.dispose());
+  const { document, app } = device;
+  const message = '发送之后的修复帧测试。'.repeat(40);
+  const sent = await sendText(device, message);
+  assert.ok(sent.planned > 5);
+
+  // The sources have been shown: the counter names the repair frames now, with the count of the transfer.
+  await waitFor(() => /^修复帧\d+·共\d+帧$/.test(squeezed(document.querySelector('.stage__counter'))), 'the repair frames to be counted');
+  assert.ok(squeezed(document.querySelector('.stage__counter')).endsWith(`共${sent.planned}帧`));
+  assert.ok(squeezed([...document.querySelectorAll('.stage__hint')].at(-1)).includes('修复帧'), 'and the hint says what they are for');
+  assert.equal(app.busy, true, 'the screen is still held: the transfer is not over until it is ended');
+
+  // They are different codes, each one a frame of the same transfer, and the receiver wants none of them once it has the sources.
+  const more = await readMoreCodes(document, 12, { known: sent.frames });
+  assert.equal(more.length, sent.planned + 12);
+  const reader = new ReceiverSession();
+  reader.setPassphrase(sent.passphrase);
+  for (const frame of sent.frames) await reader.ingestText(frame.text);
+  assert.equal(reader.snapshot()[0].state, 'complete');
+  const before = reader.snapshot()[0];
+  for (const frame of more.slice(sent.planned)) {
+    assert.equal(await reader.ingestText(frame.text), null, 'nothing is delivered a second time');
+    assert.equal(base45Decode(frame.text)[3], 0x03, 'a repair frame is a frame of protocol version 3');
+  }
+  assert.equal(reader.snapshot()[0].state, before.state);
+  reader.dispose();
+
+  // Pause holds the repair frames too, and the screen shows nothing while it does.
+  const pause = document.querySelector('.stage__controls button');
+  click(pause);
+  assert.equal(document.querySelector('.stage__canvas:not([hidden])'), null);
+  click(pause);
+  await waitFor(() => document.querySelector('.stage__canvas:not([hidden])'), 'the codes to go on');
+  click(document.querySelector('.stage__controls .btn--danger'));
+});
+
+test('what compresses goes out in fewer frames, and arrives as it was', async (t) => {
+  const message = '收款地址: bc1qxy2gdyedcjh09qwe\n金额: 0.042 BTC\n'.repeat(60);
+  const plain = await sendFrom((device) => sendText(device, message));
+  const packed = await sendFrom((device) => sendText(device, message), 'auto');
+  assert.ok(plain.planned > 10, `${plain.planned} frames as it is`);
+  assert.ok(packed.planned < plain.planned / 3, `${packed.planned} frames compressed`);
+  assert.equal(packed.fingerprint, plain.fingerprint, 'the check code is the content\'s, however it travelled');
+
+  const device = openDevice();
+  t.after(() => device.environment.dispose());
+  const { document } = device;
+  await startCamera(device, packed);
+  const card = await receivedItem(document);
+  stopCamera(document);
+  assert.equal(card.querySelector('textarea'), null, 'shown on request only');
+  click(buttonNamed(card, '显示'));
+  assert.equal(card.querySelector('textarea').value, message);
+  verifyWith(card, plain.fingerprint);
+});
+
+/** Sends from a throwaway device that is switched off afterwards; compression off unless asked for. */
+async function sendFrom(make, compression = 'off') {
+  const device = openDevice({ compression });
+  try {
+    return await make(device);
+  } finally {
+    device.environment.dispose();
+  }
+}
 
 test('on a phone the code takes the width of the window and the foot scrolls; in a desktop window the foot keeps what it needs', () => {
   // A code of the default size has 77 modules along a side, 85 with its quiet zone. The title bar

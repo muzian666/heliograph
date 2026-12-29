@@ -32,6 +32,7 @@ import {
   openReceive,
   overlay,
   press,
+  readMoreCodes,
   receivedItem,
   receivedItems,
   scanCodes,
@@ -449,7 +450,44 @@ test('what was encrypted is not marked, and a passphrase already typed does not 
   assert.equal(app.staging.list()[0].encrypted, false);
   assert.deepEqual(app.staging.list()[0].bytes, encode('没有加密的那一段'));
   assert.equal(app.receivePassphrase, sealed.passphrase.replaceAll('-', ''), 'the passphrase is where it was left');
-  assert.equal(app.receiver.snapshot().some((transfer) => transfer.error), false);
+  assert.equal(
+    app.receiver.snapshot().some((transfer) => transfer.error),
+    false,
+    JSON.stringify(app.receiver.snapshot().map((transfer) => [transfer.kdfId, transfer.state, transfer.error, transfer.receivedDataFrames, transfer.totalDataFrames])),
+  );
+});
+
+test('frames the camera missed are made up for by repair frames, and the page counts them', async (t) => {
+  // A transfer of many frames; the camera never sees two of them, but does see repair frames.
+  const text = '修复帧补上漏掉的帧，这一段内容需要很多帧。'.repeat(60);
+  const sender = openDevice();
+  let sent;
+  let more;
+  try {
+    sent = await sendText(sender, text);
+    assert.ok(sent.planned > 10);
+    more = await readMoreCodes(sender.document, 40, { known: sent.frames });
+  } finally {
+    sender.environment.dispose();
+  }
+  assert.ok(more.length >= sent.planned + 40);
+
+  const device = openDevice();
+  t.after(() => device.environment.dispose());
+  const { app, document } = device;
+  // Every frame but two, then repair frames: shown in reverse by the camera, as always, so the
+  // repair frames come first and mean nothing yet.
+  const lost = new Set([sent.frames[3].text, sent.frames[7].text]);
+  const shown = more.filter((frame) => !lost.has(frame.text));
+  await startCamera(device, { passphrase: sent.passphrase, frames: shown });
+  // While it is being received the page says how many repair frames have come in.
+  await waitFor(() => (app.receiver.snapshot()[0]?.repairFrames ?? 0) > 0, 'repair frames to be taken in');
+  assert.ok(squeezed(document.querySelector('#main .progress__meta')).includes('修复'), 'the page counts them');
+  await receivedItem(document);
+  stopCamera(document);
+  assert.deepEqual(app.staging.list()[0].bytes, encode(text));
+  assert.equal(fingerprintOf(app.staging.list()[0].fingerprint.toUpperCase()), sent.fingerprint);
+  assert.ok(squeezed(document.querySelector('#main .callout--ok')).includes('接收完成'));
 });
 
 test('a forged transfer with the same content but another name or type does not pass the comparison', async (t) => {
@@ -890,9 +928,10 @@ test('codes that belong to nobody, or to a newer protocol, are handled without h
   assert.deepEqual(notices(document), [], 'a foreign code is ignored without a word');
 
   // The same code, with the bytes that name the protocol version and the key derivation changed.
-  // (Version 2 being the current one, the probe for "newer" is 3.)
+  // (Version 3 being the current one, the probe for "newer" is 4; an older one, 2, is refused for
+  // a transfer of version 3 in the making, without a word.)
   for (const [offset, value, expected] of [
-    [3, 0x03, '更新版本'],
+    [3, 0x04, '更新版本'],
     [4, 0x7f, '不支持的保护方式'],
   ]) {
     const frame = base45Decode(sent.frames[0].text);
@@ -1250,18 +1289,20 @@ test('settings change this page while it is open', (t) => {
   click(textCheck);
   assert.equal(app.settings.checkTexts, true);
 
-  const [wipe, size, ecc, protection, interval] = dialog.querySelectorAll('select');
+  const [wipe, size, ecc, protection, compression, interval] = dialog.querySelectorAll('select');
   assert.deepEqual(
-    [wipe, size, ecc, protection, interval].map((select) => select.getAttribute('aria-label')),
-    ['无操作时自动清空', '默认二维码尺寸', '默认纠错级别', '保护方式', '默认切换间隔'],
+    [wipe, size, ecc, protection, compression, interval].map((select) => select.getAttribute('aria-label')),
+    ['无操作时自动清空', '默认二维码尺寸', '默认纠错级别', '保护方式', '发送前压缩', '默认切换间隔'],
   );
-  // Nothing is encrypted until the operator asks for a passphrase.
+  // Nothing is encrypted until the operator asks for a passphrase; what gets smaller is compressed unless turned off.
   assert.equal(protection.value, 'none');
+  assert.equal(compression.value, 'off', 'as the test devices open');
   for (const [select, value, setting, expected] of [
     [wipe, '0', 'autoWipeMinutes', 0],
     [size, 'xl', 'qrSize', 'xl'],
     [ecc, 'M', 'ecc', 'M'],
     [protection, 'passphrase', 'protection', 'passphrase'],
+    [compression, 'auto', 'compression', 'auto'],
     [interval, '400', 'intervalMs', 400],
   ]) {
     select.value = value;
@@ -1282,11 +1323,12 @@ test('settings change this page while it is open', (t) => {
       ['二维码尺寸', 'xl'],
       ['纠错级别', 'M'],
       ['切换间隔', '400'],
+      ['压缩', 'auto'],
     ],
   );
   assert.equal(view.querySelector('.passfield').hidden, false, 'the passphrase is asked for, as chosen');
   type(view.querySelector('textarea'), 'hello');
-  assert.match(textIn(view.querySelector('.summary')), /^保护方式口令加密帧数1/);
+  assert.match(textIn(view.querySelector('.summary')), /^保护方式口令加密帧数1压缩自动/);
 
   // Chosen in the dialog while the sending page is open, it shows there too, so that what the page
   // shows is always what will be sent.

@@ -1,10 +1,13 @@
 /**
- * The plaintext carried inside each frame: in the clear for an unencrypted
- * frame, inside the AEAD for an encrypted one. The layout is the same either
- * way.
+ * The plaintext carried inside each frame of protocol versions 1 and 2: in
+ * the clear for an unencrypted frame, inside the AEAD for an encrypted one.
+ * The layout is the same either way. Version 3 carries symbols instead (see
+ * symbol.js); these functions stay because frames of the older versions are
+ * still received, and the content kind, the hash and the name rules are
+ * shared by every version.
  *
  *   offset  size  field
- *   0       2     frame index (0 = manifest)
+ *   0       2     frame index (0 = manifest frame)
  *   2       2     frame count
  *   4       1     frame type: 0 = manifest, 1 = data
  *   5       ...   type-specific body
